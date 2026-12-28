@@ -2,22 +2,61 @@
 
 本项目是一个**已在 QEMU 客户机真实跑通**的 Linux 内核模块：主要业务逻辑用 **Zig 0.17.1** 编写，目录布局、编译参数和构建链路严格对齐 [`boxd-sh/virtax` 的 `worker/kernel`](https://github.com/boxd-sh/virtax/tree/main/worker/kernel)。它不使用 `zig build` 直接产出 `.ko`，而是先用 Zig 的 C 后端（`zig build-obj -ofmt=c`）把 Zig 转成 C（`host.c`），再交给目标内核官方的 Kbuild 用内核同款编译器编成 `hello_zig.ko`。
 
-> 本文档是 `zig-lkm` 子项目的**唯一完整文档**（架构原理、参数解释、核心代码、三道安全防线及正负向实测、逆向验证证据、踩坑排错全部集中在这里维护）。
-> 前面第 1～10 章的 QEMU 虚拟机安装、镜像、快照、Monitor 等基础环境说明见上级目录 [`../README.md`](../README.md)。
+> 本文档是 `zig-lkm` 子项目的**完整自包含文档**：从 QEMU 虚拟机环境准备、编译依赖安装、Zig 源码与架构原理，到三道安全防线正负向实测、逆向验证证据和踩坑排错，所需信息全部直接写在这里，无需跳转查阅其他 README。
 
 ## 快速开始（TL;DR）
+
+### 环境要求（全部在宿主机免 root 完成）
+
+- **宿主机系统**：Linux 或 WSL2 x86_64（本实验环境为 WSL2 Ubuntu 22.04）。
+- **宿主机依赖工具**：`qemu-system-x86_64`、`python3`、`ssh` / `scp` / `ssh-keygen`、下载工具（`curl` 或 `wget`）、ISO 生成工具（脚本会自动用 `apt-get download genisoimage` 在本地用户目录解压一份，无需宿主机 `sudo`）。全程**不需要宿主机 `sudo`**。
+- **Zig 版本**：必须是 **`0.17.1`**（`zig-kernel/zig.h` 与该版本严格绑定，`build.sh` 会强制校验 `zig version` 输出）。如果当前 `PATH` 里的 `zig` 不是 `0.17.1`，脚本会自动尝试 `$HOME/.zvm/0.17.1/zig`；你也可以显式指定路径：
+  ```bash
+  export ZIG=/path/to/zig-0.17.1/zig
+  ```
+  例如用官方 tar 包解压到 `$HOME/.zvm/0.17.1/zig` 后，设置上面这个变量即可（本机 Zig 0.17.1 实际路径为 `/home/reborn/.zvm/0.17.1/zig`）。
+
+### QEMU 客户机环境与自动准备流程（信息直接写全）
+
+本模块针对的客户机是仓库自带的 QEMU Ubuntu 22.04 虚拟机，具体参数如下（全部已知信息直接列出，不需要去查别的文档）：
+
+| 项目 | 值 / 说明 |
+| --- | --- |
+| 客户机操作系统 | `Ubuntu 22.04.5 LTS`（cloud-init 云镜像安装，首次启动自动创建 `ubuntu` 用户） |
+| 当前实测内核 | `5.15.0-208-generic`（`uname -r`） |
+| SSH 登录地址与端口 | `127.0.0.1:10022`（QEMU 用户态 NAT `hostfwd` 把宿主机 `10022` 转发到客户机 `22` 端口） |
+| 登录用户名 / 密码 / sudo | 用户名 `ubuntu`；密码 `ubuntu`；该用户**免密 `sudo`**；脚本自动配置的 SSH 密钥认证更是免密码直接登录 |
+| SSH 密钥与配置文件位置 | 密钥：仓库根目录 `keys/id_ed25519`（首次启动时自动生成，已被 `.gitignore` 忽略，绝不入库）；SSH 配置：仓库根目录 `run/ssh_config`（别名 `lkm`） |
+| 虚拟机磁盘与镜像 | 基础镜像在 `images/` 目录，运行写入落在 overlay 增量盘（`images/ubuntu-lkm.qcow2`），不破坏只读基础镜像 |
+
+从**一台全新克隆的机器**（还没启动过虚拟机）开始，脚本自动完成的步骤如下：
+
+1. 执行 `./zig-lkm/run-qemu.sh` 后，脚本先通过 `run/ssh_config` 尝试 SSH 连接客户机。
+2. 如果客户机不可达（例如第一次运行，`keys/`、`run/ssh_config` 还没生成），`run-qemu.sh` 会自动调用上级目录的 `start-vm.sh`：
+   - 自动下载 Ubuntu 22.04 cloudimg 镜像并做校验（首次下载需要联网）；
+   - 自动生成专用 SSH 密钥对 `keys/id_ed25519`，写入 cloud-init `seed` 配置和 `run/ssh_config`；
+   - 基于基础镜像创建 qcow2 overlay 增量盘，以守护进程方式在后台启动 QEMU，并自动等待客户机 SSH 就绪和 `cloud-init` 初始化完成。
+3. 客户机连上后，`run-qemu.sh` 会自动检查客户机是否具备模块编译环境（检查 `/lib/modules/$(uname -r)/build/Makefile`、`make`、`gcc` 三者是否都存在）：
+   - 已具备（当前实验机状态）：直接打印 `[guest] Build environment ready for kernel 5.15.0-208-generic` 并继续；
+   - 缺失：自动在客户机内执行 `sudo apt-get update -y` 和 `sudo apt-get install -y --no-install-recommends linux-headers-$(uname -r) build-essential`（客户机需要能联网访问 Ubuntu 软件源）；
+   - 极端情况（apt 源已下架当前精确版本 `5.15.0-208-generic` 的头文件）：脚本会自动改装软件源里最新的 `linux-generic` + 对应头文件和 `build-essential`，自动找出“既有内核镜像 `/boot/vmlinuz-*` 又有匹配头文件”的最高版本号，配置 GRUB 默认启动该项并让客户机重启进入新内核，等待 SSH 恢复后继续（最多自动重试 2 轮）。
+
+### 一键运行命令
 
 在**宿主机仓库根目录**（`qemu-lkm-demo/`，即本目录的上级目录）执行：
 
 ```bash
-# 一键完成：启动/检查 QEMU → 宿主机 Zig 0.17.1 生成 host.c → 签名校验 → 客户机 Kbuild 编成 .ko
-#          → 栈帧/FPU 指令检查 → 客户机两轮 insmod/rmmod（默认参数 + 自定义 who=lkm-learn）→ 断言 dmesg
+# 一键完成：自动启动/检查 QEMU + 自动装齐内核头文件 → 宿主机 Zig 0.17.1 生成 host.c → 签名校验
+#          → 客户机 Kbuild 编成 .ko → 栈帧/FPU 指令检查
+#          → 客户机两轮 insmod/rmmod（默认参数 + 自定义 who=lkm-learn）→ 断言 dmesg
 ./zig-lkm/run-qemu.sh
 
 # 也可以先 cd 进本目录，直接用相对脚本名操作：
 cd zig-lkm
 ./run-qemu.sh          # 等价于上面的完整端到端验证
-./build.sh --vm        # 只构建，产出 ./build/hello_zig.ko（不自动 insmod）
+./build.sh --vm        # 只构建（不自动 insmod），产出 ./build/hello_zig.ko
+                       # 注意：build.sh 只负责编译，假定客户机已启动且装好了 headers/gcc/make
+                       # 若不确定环境是否就绪，优先用上面的 run-qemu.sh 或先手动跑一次 run-qemu.sh
 
 # 只跑构建期校验工具的单元测试（无需 QEMU，宿主机直接运行）：
 python3 tools/check_externs.py --self-test
@@ -27,7 +66,14 @@ python3 tools/check_frames.py --self-test
 在客户机里手动加载（`who` 参数由 C 传进 Zig，Zig 格式化后打印到内核日志）：
 
 ```bash
-./ssh-vm.sh            # 在宿主机仓库根目录执行，登录客户机
+# 以下两种登录方式任选其一（都在宿主机仓库根目录执行）：
+./ssh-vm.sh
+# 或者直接用原生 ssh 命令（效果完全一样）：
+ssh -F run/ssh_config lkm
+# 再或者直接指定 IP/端口/密钥：
+ssh -p 10022 -i keys/id_ed25519 -o StrictHostKeyChecking=no ubuntu@127.0.0.1
+
+# 进入客户机后：
 cd /home/ubuntu/hello_zig_build
 sudo insmod ./hello_zig.ko who="lkm-learn"
 sudo dmesg | tail -n 5 # 必须加 sudo（Ubuntu 默认 kernel.dmesg_restrict=1）
