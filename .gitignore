@@ -1,11 +1,12 @@
 # ---- 安全红线：私钥绝不提交（start-vm.sh 会自动生成新密钥） ----
-keys/
+# 根目录锚定（/keys/ 等），避免误忽略子项目里同名的源码目录（如 zig-lkm/tools/）
+/keys/
 *.pem
 id_rsa
 id_ed25519
 
 # ---- 运行时临时状态（pid / socket / 自动生成的 ssh_config，含本机绝对路径） ----
-run/
+/run/
 
 # ---- 大体积虚拟机磁盘镜像（GitHub 单文件上限 100MB，且属二进制产物） ----
 images/*.img
@@ -15,11 +16,11 @@ images/*.qcow2
 *.img
 
 # ---- 离线练手临时目录（内含 64MB 稀疏 raw 镜像） ----
-playground/
+/playground/
 
 # ---- 脚本启动时自动生成的缓存 / 第三方工具二进制（start-vm.sh 自动重建） ----
-seed/
-tools/
+/seed/
+/tools/
 
 # ---- 内核模块编译产物 ----
 *.o
@@ -29,3 +30,8 @@ tools/
 Module.symvers
 modules.order
 .*.cmd
+
+# ---- zig-lkm 构建目录（build.sh 生成：host.c、反汇编、externs/frames 报告与中间文件） ----
+zig-lkm/build/
+__pycache__/
+*.pyc

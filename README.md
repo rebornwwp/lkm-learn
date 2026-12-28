@@ -16,6 +16,9 @@
 - 第 9 章：运行中环境操作（开关机安全等级、Monitor/`monitor.sh`、串口控制台、NAT/hostfwd 网络、scp/9p/挂数据盘）
 - 第 10 章：一页速查表（Cheat Sheet，直接复制命令）
 
+**第三部分：用 Zig 0.17.1 编写 Linux 内核模块（第 11 章）**
+- 第 11 章：严格对齐 [`boxd-sh/virtax`](https://github.com/boxd-sh/virtax/tree/main/worker/kernel) `worker/kernel` 结构与编译链路：`zig build-obj -ofmt=c` 把 Zig 转成 C，再交内核 Kbuild 编成 `hello_zig.ko`（含目录对照、参数原理、三道安全防线、正负向实测输出）
+
 ---
 
 本目录是一套**已在当前机器实际跑通**的 QEMU + Ubuntu 22.04（jammy）环境，并在虚拟机内成功完成了 `hello_lkm.ko` 的编译、`insmod` 加载、`lsmod`/`dmesg` 验证、`rmmod` 卸载以及重启后重新加载。
@@ -738,4 +741,573 @@ qemu-system-x86_64 -machine pc,accel=tcg -m 2048 -smp 2 \
   -nographic
 ```
 
-# lkm-learn
+---
+
+# 第三部分：用 Zig 0.17.1 编写 Linux 内核模块
+
+## 11. Zig + C 混合内核模块实战（严格对齐 `virtax/worker/kernel`）
+
+本章的目标：**用本机的 Zig 0.17.1 编写 Linux 内核模块，主要逻辑全部写在 Zig 里**，并且**目录结构、编译参数、构建链路与 [`boxd-sh/virtax`](https://github.com/boxd-sh/virtax/tree/main/worker/kernel) 仓库的 `worker/kernel` 保持一致**——不是用 `zig build` 直接产出 `.ko`，而是**先用 Zig 编译器的 C 后端把 Zig 转成 C（`host.c`），再交给内核官方的 Kbuild 用内核同款编译器编译、链接成 `.ko`**。
+
+本章所有命令、报错拦截、正负向测试均在当前机器真实运行通过。
+
+### 11.1 实测结论与运行环境
+
+- **Zig 版本**：`0.17.1`（本机路径 `/home/reborn/.zvm/0.17.1/zig`；`zig-kernel/zig.h` 已用 `diff` 验证与该版本 `lib/zig.h` **逐字节相同**）。
+- **参照模板**：`virtax` 仓库 `worker/kernel/`（构建期把 `zig/*.zig` 编译为 `host.c`，与 `c/*.c` 一起用内核 Kbuild 编译链接）。
+- **目标内核**：QEMU 客户机 `Ubuntu 22.04.5 LTS`，内核 `5.15.0-208-generic`（headers 位于 `/lib/modules/5.15.0-208-generic/build`，`CONFIG_CC_IS_GCC=y`、`CONFIG_GCC_VERSION=110400`、`CONFIG_MODVERSIONS=y`、`CONFIG_FRAME_WARN=1024`）。
+- **分工原因**：宿主机是 WSL2（内核 `6.6.87.2-microsoft-standard-WSL2`），既没有目标内核头文件也没有免密 `sudo`，因此：
+  - **宿主机**运行 Zig 0.17.1 把 `zig/host.zig` 生成纯 C 文件 `host.c`，并做跨语言函数签名宽度校验；
+  - **客户机**通过 SSH 接收源码，用客户机自己的内核头文件和内核同款 `gcc 11.4.0` 跑 Kbuild 生成 `hello_zig.ko`；
+  - 编出的 `.ko` 拉回宿主机做栈帧深度检查与 FPU/SIMD 指令检查，最后在客户机内 `insmod` / `rmmod` 验证。
+- **实测结果**：
+  - `insmod` 成功加载，`modinfo` 显示 `vermagic: 5.15.0-208-generic SMP mod_unload modversions`、`license: GPL`；
+  - 支持模块参数 `who=`（如 `insmod hello_zig.ko who="lkm-learn"`），该字符串通过 C ABI 传进 Zig，由 Zig 结构体拷贝、切片和字符串格式化后打印到内核日志；
+  - `rmmod` 时调用 Zig 的析构逻辑，释放 `kmalloc` 的内存并打印总计问候次数；
+  - 三道安全防线（函数签名宽度比对、ABI 版本号校验、栈帧大小检查）全部生效，负向测试均被准确拦截。
+
+一键复现（在宿主机仓库根目录执行）：
+
+```bash
+./zig-lkm/run-qemu.sh
+```
+
+它会自动完成：检查/启动 QEMU → `./build.sh --vm`（Zig→C→客户机 Kbuild→静态检查）→ 默认参数 `insmod`/`rmmod` → 自定义 `who="lkm-learn"` 参数 `insmod`/`modinfo`/`rmmod` → 再次加载留待交互观察 → 校验 `sudo dmesg` 中的关键日志行，全部匹配才返回退出码 `0`。
+
+---
+
+### 11.2 先澄清概念：`zig translate-c` 不是我们要用的东西
+
+很多人第一反应是用 `zig translate-c`，这里必须区分清楚：
+
+| 工具/命令 | 方向 | 在 `virtax` / 本项目中的角色 |
+| --- | --- | --- |
+| `zig translate-c` | **C → Zig** | 把 `.h`/`.c` 翻译成 Zig 语法（类似 `@cImport`），**不是**我们的链路 |
+| `zig build-obj -ofmt=c` | **Zig → C** | Zig 编译器的 **C 后端（C backend）**，把 Zig 源码输出成等价的 C 文件 `host.c` |
+
+#### 为什么 `virtax` 不让 Zig 直接 `@cImport` 内核头文件？
+
+`virtax` 采用的架构是 **Zig 完全不碰 Linux 内核头文件**，中间隔一层极薄的 C 封装：
+
+1. **内核里的很多“函数”其实是宏或内联包装**：例如客户机 5.15 内核里 `printk` 是宏：
+   ```c
+   #define printk(fmt, ...) printk_index_wrap(_printk, fmt, ##__VA_ARGS__)
+   ```
+   `Module.symvers` 里实际导出的符号是 `_printk`（`0x92997ed8 _printk vmlinux EXPORT_SYMBOL`），根本没有叫 `printk` 的可链接函数符号。在 Zig 里写 `extern fn printk(...)` 会在链接阶段直接报 undefined symbol。
+2. **内核头文件不是给普通用户态编译器前端设计的**：大量 GNU C 扩展、`__attribute__`、汇编内联、条件编译配置宏，直接喂给 Clang 前端（`@cImport` 底层是 libclang）既慢又容易炸。
+3. **清晰的安全边界**：所有碰内核 API（`pr_info`、`kmalloc`、`kfree`、`module_init`、`MODULE_LICENSE`）的地方都是几行短小的 C，一眼能审完；复杂的业务逻辑（状态机、数据结构、字符串处理、错误处理）全在内存安全、有 `slice`/`errdefer`/错误联合体的 Zig 里写。
+
+整体分层架构：
+
+```text
+┌──────────────────────────── 纯 Zig 世界（不 include 任何内核头） ───────────────────────────┐
+│ zig/host.zig    入口：export fn hello_zig_start/stop/greet_count(...) callconv(.c)          │
+│ zig/greeter.zig 主逻辑：Greeter 结构体、方法、slice、错误联合、errdefer、printSentinel      │
+│ zig/kernel.zig  extern fn 声明 C 薄封装（hello_zig_log_info / kmalloc / kfree）+ 易用封装  │
+│ zig/abi.zig     export const hello_zig_abi_version: u32 = 1;                               │
+└───────────────────────────────────────┬────────────────────────────────────────────────────┘
+                                        │ zig build-obj -ofmt=c （参数见 zig-as-c）
+                                        │ 目标 x86_64-linux-none（无 libc、无 OS 假设）
+                                        ▼
+                              build/module/host.c（生成的纯 C）
+                                        │ 被 zig.c 包装：#undef noinline、#define __STDC_NO_ATOMICS__ 1
+                                        ▼
+┌──────────────────────────── C 胶水层（唯一碰内核头的地方） ─────────────────────────────────┐
+│ c/main.c       module_init/module_exit/module_param/MODULE_LICENSE("GPL") + ABI 版本比对     │
+│ c/kernel_ops.c pr_info / kmalloc(GFP_KERNEL) / kfree 的薄封装，函数名统一 hello_zig_ 前缀    │
+│ c/hello_zig.h  双向函数原型声明（供 c/*.c include，并供 check_externs.py 与 host.c 比对）    │
+│ c/abi.h        #define HELLO_ZIG_ABI 1                                                     │
+└───────────────────────────────────────┬────────────────────────────────────────────────────┘
+                                        │ make -C /lib/modules/$(uname -r)/build M=$PWD modules
+                                        │ Makefile → ./compiler（选内核同款 gcc）→ Kbuild
+                                        ▼
+            c/main.o + c/kernel_ops.o + zig.o ──LD + MODPOST(含 CONFIG_MODVERSIONS CRC)──> hello_zig.ko
+```
+
+---
+
+### 11.3 目录结构：与 `virtax/worker/kernel` 逐项对照
+
+我们的代码位于仓库的 `zig-lkm/` 目录：
+
+```text
+zig-lkm/
+├── Makefile                 # 调 ./compiler 拿编译器参数，再调内核 Kbuild（仿 virtax）
+├── Kbuild                   # obj-m := hello_zig.o；hello_zig-y 组合 C 与 zig.o；CFLAGS_zig.o
+├── compiler                 # 读取内核 auto.conf，选择构建内核时的同款 gcc/clang（原样复用）
+├── zig-as-c                 # zig build-obj -ofmt=c 的固定参数列表（与 virtax x86_64 一致）
+├── zig.c                    # 包装 host.c：#undef noinline、#define __STDC_NO_ATOMICS__ 1
+├── zig-kernel/              # zig.h（Zig 0.17.1 官方）+ 6 个桥接 <linux/...> 的精简 libc 头
+│   ├── zig.h
+│   ├── LICENSE-zig
+│   ├── float.h / limits.h / stdarg.h / stdbool.h / stddef.h / stdint.h
+├── c/                       # 薄 C 胶水层（碰内核头文件与宏）
+│   ├── abi.h                # #define HELLO_ZIG_ABI 1
+│   ├── hello_zig.h          # 双向函数原型（对应 virtax 的 c/virtax.h）
+│   ├── main.c               # module_init/exit、module_param(who)、MODULE_LICENSE("GPL")
+│   └── kernel_ops.c         # hello_zig_log_info* / hello_zig_kmalloc / hello_zig_kfree
+├── zig/                     # 模块的主要逻辑（纯 Zig）
+│   ├── abi.zig              # pub const version: u32 = 1; export const hello_zig_abi_version
+│   ├── kernel.zig           # extern fn 声明与 log / heap 命名空间封装（对应 virtax 的 kernel.zig）
+│   ├── greeter.zig          # Greeter 结构体与业务逻辑（对应 virtax 各业务 .zig 文件）
+│   └── host.zig             # 根文件：no_panic、comptime 引入子模块、export fn 入口
+├── tools/                   # 构建期校验脚本（Python 等价移植自 build.rs 用到的 Rust 模块）
+│   ├── check_externs.py     # 移植自 virtax 的 src/externs.rs（含原版测试用例 --self-test）
+│   └── check_frames.py      # 移植自 virtax 的 src/frames.rs（含原版测试用例 --self-test）
+├── build.sh                 # 编排整个流程（对应 virtax 的 build.rs；用 bash 替代 Cargo/Rust）
+├── run-qemu.sh              # 在本项目 QEMU 虚拟机里一键构建、加载、卸载、断言 dmesg
+└── README.md                # 子目录速览（详细文档见仓库根 README 第 11 章）
+```
+
+与 `virtax` 的对应关系及**有意删改**的地方：
+
+| `virtax/worker/kernel` | 本项目 `zig-lkm` | 说明 |
+| --- | --- | --- |
+| `compiler`、`zig-as-c`、`zig-kernel/` | 原样复用 | `zig-as-c` 保持 x86_64 参数原样（**不加 `-j1`**，理由见 `virtax` 注释及下文） |
+| `Makefile`、`Kbuild`、`zig.c` | 同机制微调 | 模块名改为 `hello_zig`，链接对象列表改为 `c/main.o c/kernel_ops.o zig.o`；`Kbuild` 额外只对 `zig.o` 屏蔽 `unused-function` 和 `declaration-after-statement`（`zig.h` 会带未调用的 `std.Io` vtable 辅助函数，且是 C99 声明风格，而手写的 `c/*.c` 仍然严格检查） |
+| `build.rs`（Rust 构建脚本） | `build.sh`（bash） | 用户要求不引入 Rust 工具链；完整保留 `build.rs` 的核心步骤：拷贝固定 `SOURCES` 到干净构建目录 → 强制 `zig version == 0.17.1` → 解析 `zig-as-c` 调 `zig ... -femit-bin=.../host.c zig/host.zig` → 签名校验 → `make ... modules` → 栈帧检查 |
+| `src/externs.rs` | `tools/check_externs.py` | Python 等价实现，并额外修复了 C 块注释/行注释里含 `(`、`;` 或前缀名时污染相邻声明解析的问题（有专门回归测试） |
+| `src/frames.rs` | `tools/check_frames.py` | Python 等价实现 x86-64 AT&T 反汇编栈帧累加器（含 `push` 挂起计数、gcc 对齐栈保留寄存器 `%r8`~`%r15` 追踪、`.cold` 函数合并），原版单元测试原样搬入并通过 |
+| `arm64/`、`hooks.h`、`VIRTAX_TEST_HOOKS`、`version.h`、自研页表/缺页处理代码 | 不引入 | 那些是 `virtax` 内存分配器/页表钩子专有的测试与版本机制；我们只需它的**内核模块骨架与编译链路** |
+
+`zig-kernel/` 里那 6 个小头文件（`stdarg.h`、`stddef.h`、`stdint.h`、`stdbool.h`、`limits.h`、`float.h`）的作用：内核编译环境没有 glibc 开发头文件，而 `zig.h` 会 `#include <stdarg.h>`、`<stdint.h>` 等。`zig-kernel/` 通过 `-I$(src)/zig-kernel` 提供桥接到 `<linux/...>`（如 `<linux/stddef.h>`、`<linux/types.h>`）的极简替代头，让 `host.c` + `zig.h` 能在内核编译环境里顺畅通过。
+
+---
+
+### 11.4 `zig-as-c` 编译参数逐条解释（内核态红线）
+
+`zig-as-c` 文件每行一个词（或以 `#` 开头的注释），`build.sh` 读出的参数依次传给 `zig`：
+
+```text
+build-obj
+-ofmt=c
+-target
+x86_64-linux-none
+-mcpu=x86_64-sse-sse2-mmx-x87
+-mno-red-zone
+-fno-stack-check
+-O
+ReleaseSmall
+```
+
+| 参数 | 含义与为什么必须这样写 |
+| --- | --- |
+| `build-obj -ofmt=c` | 不生成 `.o` 机器码，而是让 Zig 的 C 后端输出 C 源代码（默认输出文件名是 `host.c`，我们用 `-femit-bin=<路径>/host.c` 显式指定位置） |
+| `-target x86_64-linux-none` | freestanding（无操作系统 libc ABI 假设）目标：`none` 表示没有用户态 C 运行库，避免生成依赖 glibc 行为的代码 |
+| `-mcpu=x86_64-sse-sse2-mmx-x87` | **最容易看反的一条！** 在 LLVM/Zig 的 CPU feature 语法里，名字前面的 `-` 是**关闭（disable）**该特性！所以这条的意思是**关闭** SSE、SSE2、MMX、x87，而不是启用它们。Linux 内核正常模块代码里**严禁使用 FPU/SIMD**（否则在内核态污染用户进程的浮点/SIMD 寄存器上下文，轻则用户程序算错数，重则内核直接报错；内核要用 FPU 必须显式 `kernel_fpu_begin()`/`end()` 且有很多限制） |
+| `-mno-red-zone` | 关闭 x86-64 SysV ABI 默认的“栈红区”（RSP 下方 128 字节函数可自由使用而不动 RSP）。**用户态**信号处理有内核帮忙跳过红区，但**内核态**中断/异常直接在当前栈顶往下压栈，会踩烂红区里的局部变量，所以内核代码一律 `-mno-red-zone`（内核自身 Kbuild 也带这个参数） |
+| `-fno-stack-check` | 关闭栈溢出探测辅助调用（stack-clash probing），避免生成调用外部探测函数的代码 |
+| `-O ReleaseSmall` | 优化体积的 release 模式，不带 Debug 模式的巨大安全断言栈开销；这里注意一个细节：内核 Kbuild 自身会给 `c/*.c` 和 `zig.c` 加上内核配置的加固选项（如客户机的 `CONFIG_UBSAN`、栈保护 `__stack_chk_fail` 等），从 `nm -u` 能看到这些符号由内核正常提供，链接完全没问题 |
+
+另外两条硬约束：
+
+1. **`zig.h` 必须与 Zig 编译器版本严格一致**：`host.c` 第一行是 `#include "zig.h"`，里面全是 Zig 编译器内置运行时辅助函数。`build.sh` 强制检查 `zig version` 输出必须等于字符串 `0.17.1`，否则直接退出（本机 `~/.zvm` 下同时存在 `0.15.2`、`0.17.0`、`0.17.1`，脚本不怕拿错版本）。
+2. **`pub const panic = std.debug.no_panic;` 必须写在根文件 `zig/host.zig` 里**：Zig 默认 panic 处理会尝试格式化调用栈并写文件描述符 2（stderr），内核模块里没有 `stderr`！用 `std.debug.no_panic` 后，如果发生理论上不可达的路径会走编译器 `unreachable` 陷阱而不是试图调用 OS 写日志；同时我们自己的业务逻辑全部用错误联合返回值把错误显式传回 C 层。
+
+---
+
+### 11.5 核心源码讲解
+
+#### 1. Zig 如何“调用内核”：`zig/kernel.zig` + `c/kernel_ops.c`
+
+Zig 这边只写平坦 C ABI 的 `extern fn`（指针宽度、整数宽度清晰）：
+
+```zig
+extern fn hello_zig_log_info(msg: [*:0]const u8) void;
+extern fn hello_zig_log_info_u64(label: [*:0]const u8, value: u64) void;
+extern fn hello_zig_log_err(msg: [*:0]const u8, err: c_int) void;
+extern fn hello_zig_kmalloc(size: usize) ?*anyopaque;
+extern fn hello_zig_kfree(ptr: ?*anyopaque) void;
+
+pub const heap = struct {
+    pub fn create(comptime T: type) ?*T {
+        const raw = hello_zig_kmalloc(@sizeOf(T)) orelse return null;
+        return @ptrCast(@alignCast(raw));
+    }
+    pub fn destroy(ptr: anytype) void {
+        hello_zig_kfree(ptr);
+    }
+};
+```
+
+对应的 C 薄封装 `c/kernel_ops.c`（只 include 内核头，不 include `host.c`）：
+
+```c
+void hello_zig_log_info(const char *msg)
+{
+	pr_info("hello_zig: %s", msg);
+}
+...
+void *hello_zig_kmalloc(u64 size)
+{
+	return kmalloc((size_t)size, GFP_KERNEL);
+}
+
+void hello_zig_kfree(void *ptr)
+{
+	kfree(ptr);
+}
+```
+
+`c/hello_zig.h` 中统一用 `u64`/`int`/`const char *` 等固定宽度类型声明原型，且所有跨语言函数（包括 Zig 导出给 C 调用的、C 实现给 Zig 调用的）**全部以 `hello_zig_` 开头**——这是 `check_externs.py` 筛选需要比对的函数集合的依据。
+
+#### 2. Zig 的主逻辑：`zig/greeter.zig`
+
+展示了在 C 后端下依然好用的 Zig 语言特性：
+
+- `struct` 字段默认值、方法语法（`self: *Greeter`）、`[]const u8` 切片与边界检查；
+- **错误联合 `StartError!*Greeter`** 与 `errdefer kernel.heap.destroy(self)`（出错自动回滚内存）；
+- 定长栈缓冲区 + 格式化字符串：注意 **Zig 0.17 标准库 API 变更踩坑**——老教程常见的 `std.fmt.bufPrintZ` 在 0.17.1 已经改名为弃用包装，官方推荐直接用 `std.mem.printSentinel`：
+
+```zig
+pub fn greet(self: *Greeter) void {
+    self.count += 1;
+    var line: [192]u8 = undefined;
+    const msg = std.mem.printSentinel(
+        &line,
+        "Hello, {s}! Greeting #{d} from Zig 0.17.1 (ABI {d}), compiled Zig -> C -> .ko!\n",
+        .{ self.name(), self.count, abi.version },
+        0, // 第 4 个参数是哨兵值（NUL 结尾），返回 [:0]u8，可直接当 C 字符串指针用
+    ) catch "greeting format error\n";
+    kernel.log.info(msg.ptr);
+}
+```
+
+`printSentinel` 格式化出的字符串是以 `\0` 结尾的 `[:0]u8`，所以 `msg.ptr` 能直接作为 `[*:0]const u8` 传给 C 的 `const char *msg` 参数。
+
+#### 3. Zig 导出给 C 的入口：`zig/host.zig`
+
+```zig
+pub const panic = std.debug.no_panic;
+
+comptime {
+    _ = abi;      // 强制分析 abi.zig，使其 export const hello_zig_abi_version 被发出
+    _ = greeter;
+}
+
+var active: ?*greeter.Greeter = null;
+
+export fn hello_zig_start(abi_from_c: u32, who: [*:0]const u8) callconv(.c) c_int {
+    if (abi_from_c != abi.version) return -kernel.E.INVAL;
+    if (active != null) {
+        kernel.log.err("hello_zig_start called while already active", -kernel.E.INVAL);
+        return -kernel.E.INVAL;
+    }
+    const g = greeter.Greeter.create(std.mem.span(who)) catch |err| {
+        const code: c_int = switch (err) {
+            error.OutOfMemory => -kernel.E.NOMEM,
+            error.InvalidName => -kernel.E.INVAL,
+        };
+        kernel.log.err("Greeter.create failed", code);
+        return code;
+    };
+    active = g;
+    kernel.log.info("Zig logic starting (struct + slice + error union + std.mem.printSentinel working)\n");
+    g.greet();
+    g.greet();
+    return 0;
+}
+
+export fn hello_zig_stop() callconv(.c) void { ... }
+```
+
+要点：
+- 必须用 `export fn ... callconv(.c)`，让 Zig 按 C 调用约定导出全局可见符号，函数名与 C 原型完全一致。
+- `std.mem.span(who)` 把 NUL 结尾的 `const char *` 转成 Zig `[]const u8` 切片，`Greeter.create` 再检查长度（非空且 `< 64` 字节）并用 `@memcpy` 拷进结构体自己的定长缓冲区 `name_buf`，不依赖模块参数内存在卸载前的生命周期。
+- C 的模块入口 `c/main.c` 负责 `module_init`/`module_exit`/`MODULE_LICENSE("GPL")`，并在调用 `hello_zig_start` **之前**先比对 `hello_zig_abi_version` 与 `HELLO_ZIG_ABI` 宏是否相等。
+
+---
+
+### 11.6 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
+
+`virtax` 的构建脚本不只是调一下编译器，它在编译前后做了三道防线。我们完整移植并做了真实负向测试：
+
+#### 防线 1：跨编译单元函数签名宽度比对（`tools/check_externs.py`）
+
+**问题**：`zig.c` 里故意**不** `#include "c/hello_zig.h"`（和 `virtax` 一样，`zig.c` 只 include `host.c`），于是 `zig.o` 和 `c/main.o` / `c/kernel_ops.o` 是两个**独立的 C 编译单元**。如果你在 `zig/kernel.zig` 把 `extern fn hello_zig_log_info` 参数写成 `u64`（返回 `u64` 或参数少写一个），而 C 头文件写的是 `void(const char *)`，**gcc 编译时一声不吭，链接也成功**，直到运行时才因为寄存器约定不匹配踩内存崩溃！
+
+**原理**：脚本从 `host.c` 中挑出所有 `zig_extern ... hello_zig_*` 声明（`host.c` 自动生成的 extern 声明），与 `c/hello_zig.h` 去掉注释和预处理行后按 `;` 切分的原型逐一比对“参数个数、每个参数宽度（void / pointer / N bytes）、返回宽度”。返回类型映射表覆盖 `void`、`u32`/`int`/`uint32_t`、`u64`/`size_t`/`uintptr_t`/`unsigned long`、`u8`/`char`、任意带 `*` 的指针（一律视为 8 字节 pointer）。
+
+**负向测试 1（真实运行）**：在临时副本里把 `c/hello_zig.h` 的 `void hello_zig_stop(void);` 改成 `unsigned long hello_zig_stop(void);`，跑 `build.sh --vm`：
+
+```text
+[2/5] Checking Zig <-> C function signatures (host.c vs c/hello_zig.h)
+/tmp/.../host.c: 1 function signature mismatch(es) against .../c/hello_zig.h:
+  - hello_zig_stop is () returning void to the Zig and () returning 8 bytes in header
+# 退出码 = 1，Kbuild 根本不会执行
+```
+
+#### 防线 2：ABI 版本号双重确认（`c/abi.h` ↔ `zig/abi.zig`）
+
+`c/abi.h` 定义 `#define HELLO_ZIG_ABI 1`，`zig/abi.zig` 定义 `pub const version: u32 = 1` 并 `export const hello_zig_abi_version: u32 = version`。C 和 Zig 两边各自独立维护版本宏/常量，模块加载时先比对编译进两边的值，再比对 `hello_zig_start` 运行时传入的 `HELLO_ZIG_ABI`。防止改了接口忘了同步某一边。
+
+**负向测试 2（真实运行）**：在临时副本里只把 `c/abi.h` 改成 `#define HELLO_ZIG_ABI 2`（Zig 保持 `1`）。因为两边类型没变，编译和签名宽度校验都通过（这是预期的，ABI 版本检查在加载时做），但 `insmod` 时：
+
+```text
+insmod exit code = 1 (expected non-zero)
+insmod output: insmod: ERROR: could not insert module ./hello_zig.ko: Invalid parameters
+[ 5601.459759] hello_zig: abi.zig says ABI 1 and abi.h 2: the module is not built from one ABI
+module NOT loaded (as expected)
+```
+
+#### 防线 3：栈帧深度检查 + FPU/SIMD 零指令检查（`tools/check_frames.py`）
+
+内核栈非常小（x86-64 上通常 16 KiB，还要被中断嵌套、系统调用深层调用链共用），绝不能让某个函数一下 `sub $0x2000, %rsp` 干掉半个栈。
+
+- `check_frames.py` 读取 `objdump -d --no-show-raw-insn hello_zig.ko`（AT&T 语法），逐函数累加所有让 `%rsp` 下移的字节数和 `push` 的 8 字节，正确处理：
+  - `sub $0x.., %rsp` / `add $-0x.., %rsp` / `leaq -0x..(%rsp), %rsp` / 32 位 `subq/addq/leaq`；
+  - `push` 后紧跟 `pop` 不计入峰值（模拟 push/pop 配对），`cmp`/`test` 不改 `%rsp`；
+  - gcc 为栈对齐生成的 `lea 0x8(%rsp), %r10; and $-16, %rsp; ... lea -0x8(%r10), %rsp` 模式（追踪 `%r8`~`%r15` 是否被覆盖，覆盖了就报错要求人工看）；
+  - 遇到无法静态确定栈移动量的指令（`enter`、`call __chkstk`、`mov %rax, %rsp` 等）**宁可报错拒绝，也不漏报**；
+  - 把 `foo.cold` / `foo.cold.12` 的栈帧合并计入 `foo`（防止冷路径函数栈帧被藏在小函数里）。
+- 阈值取自内核配置的 `CONFIG_FRAME_WARN`（本客户机为 `1024` 字节），超过即判构建失败。
+- 我们的 `build.sh` 还在 `.ko` 反汇编里额外 grep `xmm*`/`ymm*`/`zmm*` 向量寄存器，一旦非零立即报错。
+
+两个 Python 校验工具都支持 `--self-test`，里面**原样收录了 `virtax` 的 `src/externs.rs` 和 `src/frames.rs` 的 Rust 单元测试断言**，已实测全部通过：
+
+```text
+check_externs.py self-test: PASS
+check_frames.py self-test: PASS
+```
+
+本模块正式构建的实测栈帧结果（最大栈帧仅 264 字节，余量非常充足）：
+
+```text
+[4/5] Checking .ko stack frames (max allowed: 1024 bytes, CONFIG_FRAME_WARN)
+module.ko: 20 functions read, 19 with a frame, 6 of them moving the stack pointer, largest greeter_Greeter_greet__903 264
+```
+
+---
+
+### 11.7 构建脚本与 Kbuild 细节说明
+
+#### 1. `Makefile` 与 `compiler`：为什么要用“内核同款编译器”
+
+`Makefile`（与 `virtax` 一致）先执行 `./compiler <KERNELDIR>` 拿到一串 `make` 变量覆盖参数，再调内核 Kbuild：
+
+```make
+KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+
+modules:
+	words=$$(sh ./compiler '$(KERNELDIR)') && \
+	$(MAKE) -C '$(KERNELDIR)' M='$(CURDIR)' $$words \
+		KCFLAGS='-ffile-prefix-map=$(CURDIR)=.' modules
+```
+
+`compiler` 脚本读取 `$(KERNELDIR)/include/config/auto.conf` 里的 `CONFIG_CC_IS_GCC`、`CONFIG_GCC_VERSION`、`CONFIG_CC_IS_CLANG` 等，如果内核是用 GCC 11 编译的，它会优先找 `gcc-11` 或 `gcc`，并传入 `CC=...`（避免内核编译用 GCC 而模块用了系统默认 Clang 导致 `Invalid module format` 或 ABI 不一致）。`-ffile-prefix-map=$(CURDIR)=.` 把编译路径前缀映射成 `.`，保证可复现构建（路径不嵌进 `.ko` 调试信息里）。
+
+#### 2. 编译输出里两条“看着像问题但正常”的提示
+
+实测客户机 Kbuild 输出里有这两段：
+
+1. `warning: the compiler differs from the one used to build the kernel`
+   ```text
+   The kernel was built by: gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+   You are using:           gcc (Ubuntu 11.4.0-1ubuntu1~22.04.5) 11.4.0
+   ```
+   原因：Ubuntu 22.04 仓库里的 `gcc-11` 软件包从 `22.04.3` 更新到了 `22.04.5`（内核头包构建后 apt 升级了 gcc 补丁包）。**主版本和完整编译器版本 `11.4.0` 完全一致**，内核检测字符串是整行比对所以提示 warning，对模块 ABI 没有任何影响（`insmod` 正常通过 `vermagic` 与 `MODVERSIONS` CRC 校验）。
+2. `Skipping BTF generation for ... due to unavailability of vmlinux`
+   原因：客户机只安装了 `linux-headers-5.15.0-208-generic`，没有安装带完整 DWARF 调试信息的 `/usr/lib/debug/boot/vmlinux-...`（`linux-image-...-dbgsym`）。内核编译模块时顺手生成 BTF（BPF 类型格式信息）需要 vmlinux 的 BTF 做基础，找不到就跳过。**BTF 只影响 BPF CO-RE / 高级调试，不影响普通内核模块的加载与运行。**
+
+---
+
+### 11.8 完整实测记录（正向 + 逆向验证）
+
+执行 `./zig-lkm/run-qemu.sh`（完整日志退出码 `EXIT_CODE=0`）的关键输出如下。
+
+#### 1. 构建与静态检查（宿主机 Zig 0.17.1 → 客户机 Kbuild）
+
+```text
+=== 1. Building Zig LKM (zig -> host.c -> guest Kbuild -> .ko) ===
+[1/5] zig 0.17.1 build-obj -ofmt=c -> .../zig-lkm/build/module/host.c
+      flags: -target x86_64-linux-none -mcpu=x86_64-sse-sse2-mmx-x87 -mno-red-zone -fno-stack-check -O ReleaseSmall
+[2/5] Checking Zig <-> C function signatures (host.c vs c/hello_zig.h)
+8 functions between the module's Zig and its C, each as .../c/hello_zig.h has it
+[3/5] Kbuild (QEMU guest via SSH): syncing .../build/module -> guest:/home/ubuntu/hello_zig_build
+  CC [M]  /home/ubuntu/hello_zig_build/c/main.o
+  CC [M]  /home/ubuntu/hello_zig_build/c/kernel_ops.o
+  CC [M]  /home/ubuntu/hello_zig_build/zig.o
+  LD [M]  /home/ubuntu/hello_zig_build/hello_zig.o
+  MODPOST /home/ubuntu/hello_zig_build/Module.symvers
+  CC [M]  /home/ubuntu/hello_zig_build/hello_zig.mod.o
+  LD [M]  /home/ubuntu/hello_zig_build/hello_zig.ko
+  BTF [M] /home/ubuntu/hello_zig_build/hello_zig.ko
+[4/5] Checking .ko stack frames (max allowed: 1024 bytes, CONFIG_FRAME_WARN)
+module.ko: 20 functions read, 19 with a frame, 6 of them moving the stack pointer, largest greeter_Greeter_greet__903 264
+[5/5] Done: .../zig-lkm/build/hello_zig.ko
+```
+
+编译过程中我们手写的 `c/main.c`、`c/kernel_ops.c` 零警告（`-Werror` 严格标准下通过），屏蔽了生成代码特定告警的 `zig.o` 也干净通过；Zig 格式化用到的 `memcpy`/`memset`/`memmove` 在 `Module.symvers` 里都有内核导出项（`EXPORT_SYMBOL`），由内核 MODPOST 自动加上 CRC 版本信息。
+
+#### 2. 客户机加载、传参、卸载与 `dmesg`
+
+```text
+--- Test A: insmod with default parameter (who="world") ---
+hello_zig 16384 0 - Live 0x0000000000000000 (OE)
+module param who = world
+--- Test B: insmod with custom parameter (who='lkm-learn') ---
+module param who = lkm-learn
+--- modinfo of hello_zig.ko ---
+filename:       /home/ubuntu/hello_zig_build/./hello_zig.ko
+description:    Hello world Linux kernel module written mainly in Zig 0.17.1 (Zig -> C via -ofmt=c, then Kbuild)
+license:        GPL
+vermagic:       5.15.0-208-generic SMP mod_unload modversions 
+parm:           who:Who the Zig module says hello to (default: world) (charp)
+--- Leaving module loaded for interactive inspection ---
+Module                  Size  Used by
+hello_zig              16384  0
+
+=== sudo dmesg produced by this test ===
+[ 5658.684112] hello_zig: Zig logic starting (struct + slice + error union + std.mem.printSentinel working)
+[ 5658.685364] hello_zig: Hello, world! Greeting #1 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+[ 5658.685390] hello_zig: Hello, world! Greeting #2 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+[ 5658.928252] hello_zig: Goodbye from Zig! Total greetings sent: 2
+[ 5659.141398] hello_zig: Zig logic starting (struct + slice + error union + std.mem.printSentinel working)
+[ 5659.141582] hello_zig: Hello, lkm-learn! Greeting #1 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+[ 5659.141599] hello_zig: Hello, lkm-learn! Greeting #2 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+[ 5659.376988] hello_zig: Goodbye from Zig! Total greetings sent: 2
+[ 5659.573899] hello_zig: Zig logic starting (struct + slice + error union + std.mem.printSentinel working)
+[ 5659.574073] hello_zig: Hello, world! Greeting #1 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+[ 5659.574087] hello_zig: Hello, world! Greeting #2 from Zig 0.17.1 (ABI 1), compiled Zig -> C -> .ko!
+
+ALL CHECKS PASSED: Zig-generated logic loaded, greeted, freed and unloaded cleanly.
+```
+
+几个常见疑问解释：
+
+- **为什么 `lsmod` 后面有 `(OE)`，`/sys/module/hello_zig/taint` 是 `OE`？**
+  - `O` = **O**ut-of-tree module（树外编译的第三方模块，不是内核源码树内一起编的）；
+  - `E` = unsigned module（模块没有用内核信任密钥签名）。Ubuntu 默认没有开启强制模块签名（`CONFIG_MODULE_SIG_FORCE` 未开），且 QEMU 未开 Secure Boot lockdown，所以未签名也能正常 `insmod`；模块 `MODULE_LICENSE("GPL")` 已声明 GPL 许可证，所以**不会**带闭源模块的 `P` taint 标记。
+- **为什么直接敲 `dmesg` 报 `Operation not permitted`？**
+  Ubuntu 默认设置 `kernel.dmesg_restrict=1`，内核日志 ring buffer 只有 root（或 `CAP_SYSLOG`）能读。在客户机里看日志请用 **`sudo dmesg`**（之前的 `hello_lkm` 脚本里也是 `sudo dmesg`）。
+
+#### 3. 逆向证据 1：`nm` 符号表证明 C 与 Zig 真正链接成了一个模块
+
+在客户机 `/home/ubuntu/hello_zig_build` 下执行 `nm -u hello_zig.ko`（未定义、需要从内核导入的符号）：
+
+```text
+                 U __fentry__
+                 U __kmalloc
+                 U __stack_chk_fail
+                 U __ubsan_handle_load_invalid_value
+                 U __ubsan_handle_out_of_bounds
+                 U __x86_indirect_thunk_rax
+                 U __x86_return_thunk
+                 U _printk
+                 U kfree
+                 U memcpy
+                 U memset
+                 U param_ops_charp
+```
+
+可以看到：
+- `hello_zig_log_info`、`hello_zig_kmalloc` 等跨语言调用**一个都不在未定义符号列表里**——Zig 调的 C 封装由 `c/kernel_ops.o` 提供，C 调的 `hello_zig_start`/`stop` 由 `zig.o` 提供，在模块内部已全部闭环。
+- 需要内核提供的只有 `_printk`（我们的 C 封装用 `pr_info` 展开后调它）、`__kmalloc`/`kfree`（C 封装里的 `kmalloc`/`kfree`）、`memcpy`/`memset`（Zig 切片拷贝生成）以及内核自带的编译器加固符号（`__stack_chk_fail`、`__ubsan_*`、`__x86_*` thunk）。
+
+同时 `nm hello_zig.ko` 能看到两边的全局符号都定义在同一个 `.ko` 里：
+
+```text
+00000000000004d0 t greeter_Greeter_greet__903
+00000000000007b0 T hello_zig_greet_count
+0000000000000020 T hello_zig_kfree
+0000000000000000 T hello_zig_kmalloc
+0000000000000000 T hello_zig_log_info
+0000000000000820 T hello_zig_start
+00000000000007d0 T hello_zig_stop
+```
+
+对 `.ko` 全量反汇编统计 SSE/AVX/x87 指令（`xmm`/`ymm`/`zmm`/`fld`/`fst`/`movss`/`movsd`/`movaps` 等）的数量为 **`0`**。
+
+#### 4. 逆向证据 2：看生成的 `host.c` 长什么样
+
+打开构建产物 `zig-lkm/build/module/host.c`（该文件由脚本生成，不入 git），可以清楚看到 Zig 是如何映射为纯 C 的：
+
+- 导出符号用宏映射成干净的 C 符号名（`host.c` 内部函数名带编译器消歧后缀 `__220`）：
+  ```c
+  #define host_hello_zig_start__220 hello_zig_start
+  ```
+- Zig 入口函数签名（`u32` → `uint32_t`，`[*:0]const u8` → `uint8_t const *`，`c_int` → `signed int`）：
+  ```c
+  signed int host_hello_zig_start__220(uint32_t const a0, uint8_t const *const a1) {
+   struct greeter_Greeter_976 *t1;
+   struct slice_u8_50 t3;
+   struct slice_u8_49 t4;
+   struct errunion_ptr_greeter_Greeter_978 t5;   /* 错误联合变成 struct { error, payload } */
+   ...
+   t0 = a0 != UINT32_C(1);
+   if (t0) {
+    return -22;                                 /* 我们的 -kernel.E.INVAL (-22) */
+   }
+  ```
+- `Greeter.greet` 里 `self.count += 1` 和 `std.mem.printSentinel(...)` 对应的 C 片段：
+  ```c
+  static void greeter_Greeter_greet__903(struct greeter_Greeter_976 *const a0) {
+   ...
+   struct slice_u8_50 t6;                        /* Zig 的 []u8 变成 { ptr, len } 结构体 */
+   struct tuple_3_slice_u8_u64_u32_1235 t10;     /* 格式化参数元组 .{ name, count, version } */
+   struct errunion_slice_u8_1239 t11;            /* printSentinel 返回的错误联合 */
+   ...
+   t3 = (uint64_t *)&t2->count;
+   t4 = (*t3);
+   t4 = t4 + UINT64_C(1);
+   (*t3) = t4;                                   /* self.count += 1 */
+   ...
+   t11 = mem_printSentinel__func_3__1222(t7, t10);
+   t12 = t11.error == UINT16_C(0);               /* 检查 error union 是否无错误 */
+   if (t12) {
+    t13 = t11.payload;
+    ...
+   } else {
+    t6 = (struct slice_u8_50){((uint8_t const *)&__anon_1244),(uintptr_t)22ul}; /* catch 兜底字符串 */
+   }
+  ```
+
+所有 Zig 高层抽象（结构体方法、切片、元组、错误联合、错误回滚）都被 C 后端展平成了普通 C 结构体和控制流，再交给内核自己的 gcc 11.4.0 按内核编译选项（`-fno-strict-aliasing`、retpoline/return thunk、栈保护、UBSAN 等）编译成原生内核机器码。
+
+---
+
+### 11.9 日常使用与手动交互命令速查
+
+在**宿主机**（仓库根目录 `/home/reborn/qemu-lkm-demo`）：
+
+```bash
+# 1. 一键构建 + 在客户机完成正反两次加载/卸载测试 + 自动断言日志（最推荐）
+./zig-lkm/run-qemu.sh
+
+# 2. 只构建（宿主机跑 Zig + check_externs，客户机跑 Kbuild，产物拉回 zig-lkm/build/hello_zig.ko）
+./zig-lkm/build.sh --vm
+
+# 3. 只运行两个校验工具的自带单元测试（无需 QEMU）
+python3 zig-lkm/tools/check_externs.py --self-test
+python3 zig-lkm/tools/check_frames.py --self-test
+
+# 4. 在已有匹配内核头文件的 Linux 机器上纯本地构建（不经 SSH，行为等价 virtax build.rs）
+KERNELDIR=/lib/modules/$(uname -r)/build ./zig-lkm/build.sh
+```
+
+在**客户机**（先 `./ssh-vm.sh` 登录进去）手动操作：
+
+```bash
+cd /home/ubuntu/hello_zig_build
+
+sudo insmod ./hello_zig.ko                  # 默认 who="world"，Zig 打印 2 次问候
+sudo insmod ./hello_zig.ko who="Zig世界"     # UTF-8 中文也可传（限制：1~63 字节，且不能含 0x20/0xA0 等被内核当空白的字节，见 11.10 踩坑表）
+cat /sys/module/hello_zig/parameters/who    # 查看模块参数
+sudo lsmod | grep hello_zig
+sudo dmesg | tail -n 10                     # 必须加 sudo（dmesg_restrict=1）
+
+sudo rmmod hello_zig                        # 调用 Zig 的 hello_zig_stop -> Greeter.destroy -> kfree
+sudo dmesg | tail -n 3                      # 看到 Goodbye from Zig! Total greetings sent: 2
+```
+
+### 11.10 踩坑与排错清单
+
+| 现象 | 原因与解决方法 |
+| --- | --- |
+| `error: root source file struct 'fmt' has no member named 'bufPrintZ'` | Zig 0.17 对 `std.fmt` 做了重构，改用 `std.mem.printSentinel(buf, fmt, args, 0)`（或 `std.fmt.bufPrint` 非 NUL 结尾版本） |
+| 链接时报 `undefined reference to 'printk'` | 内核 `printk` 是宏，符号名是 `_printk` 且带 `printk_index_wrap` 内联逻辑；不要在 Zig 里 `extern fn printk`，通过 C 薄封装调用 `pr_info`/`pr_err` |
+| `zig.h` 编译报一堆类型/宏找不到 | 检查是否忘了在 `zig.c` 里写 `#undef noinline`（内核宏 `noinline` 会干扰 `zig.h` 的 `#ifdef noinline` 检测）和 `#define __STDC_NO_ATOMICS__ 1`；检查 `CFLAGS_zig.o` 是否带 `-I$(src)/zig-kernel` |
+| `zig` 生成的 C 报 implicit declaration / builtin 类型冲突警告 | `zig.h` 自己声明了 `memcpy`/`memset`/`memmove`，与内核 `<linux/string.h>` 原型写法略有差异；在 `CFLAGS_zig.o` 里用 `$(call cc-disable-warning,...)` 仅对 `zig.o` 关闭 `builtin-declaration-mismatch`、`incompatible-library-redeclaration` 等告警 |
+| 构建脚本莫名被 `.gitignore` 忽略（如 `tools/` 目录） | 原 `.gitignore` 里 `tools/` 是匹配**任意层级**的 `tools` 目录，会把 `zig-lkm/tools/` 也忽略。本次已把根目录专用的缓存目录规则改成根锚定写法 `/tools/`、`/seed/`、`/keys/`、`/run/`，子项目源码目录不再受影响 |
+| `host.c` 已经手改，重新 `make` 却不更新 | `host.c` 是由 `zig build-obj -ofmt=c` 生成的中间文件，切勿手改！永远改 `zig/*.zig` 后重新运行 `build.sh` 或 `run-qemu.sh` |
+| **传 UTF-8 中文参数时字符串莫名被截断（`who="Zig内核"` 打印成 `Zig内\xe6`）** | **内核 `0xA0` 字节坑（本次实测挖出并精确定位根因）**：`核` 的 UTF-8 编码是 `E6 A0 B8`，`你` 是 `E4 BD A0`，`码` 是 `E7 A0 81`——它们的字节里都含 **`0xA0`**！实测用 `strace -e trace=finit_module` 抓包，看到 `insmod` 传给内核系统调用的参数完整无缺（`finit_module(3, "who=ab\240cd", 0)`，其中 `\240` 即八进制 `0xA0`），说明不是 shell、`sudo` 或 kmod 截断，而是**内核自己**截断的：内核 `include/linux/ctype.h` 的 `isspace()` 查 `_ctype[]` 表，该表把 `0xA0`（Latin-1 不间断空格 NBSP）也标了 `_S`（空白）标志，导致 `kernel/params.c` 的 `next_arg()` 把 `0xA0` 当普通空格切开参数！决定性对照实验：执行 `sudo insmod hello_zig.ko "who=ab$(printf '\xa0')who=second"`，`/sys/module/hello_zig/parameters/who` 的值变成 **`second`**（和传真空格 `"who=ab who=second"` 结果完全一致，因为 `0xA0` 后的 `who=second` 被当成了下一个参数解析！而若 `0xA0` 后只是无 `=` 的残片，则被内核当多余参数忽略）。同理，即使执行 `sudo insmod ./hello_zig.ko "who=hello world"`（shell 已把整段作为一个 argv 传入，`finit_module` 收到完整字符串），实测 `who` 的值依然只有 `hello`——因为内核参数解析器面对的是一整条字符串缓冲区，**并不感知 shell 的引号边界**，一律按空白符切分。所以给内核模块传字符串参数时，若参数值含非 ASCII 字节（UTF-8 多字节汉字等）甚至普通空格，都可能被内核 `next_arg()` 按空白符拆分；需要复杂字符串时，要么确保字节序列不含 `0x20`/`0xA0` 等空白字节（如 `who="Zig世界"` 实测 9 字节完整打印，ASCII 无空格字符串也完全正常），要么改用数值/字节数组参数自行编码传输 |

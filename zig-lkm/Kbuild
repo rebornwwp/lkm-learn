@@ -1,0 +1,18 @@
+obj-m := hello_zig.o
+hello_zig-y := c/main.o c/kernel_ops.o zig.o
+
+# The Zig, as the C it writes out (host.c through zig.c), with zig.h and the
+# few standard headers zig.h asks for; and quiet about what that C does by
+# its nature: locals it leaves unused or only sets, constants it never reads,
+# the math builtins zig.h declares in its own words, and zig.h's tests of
+# float macros a kernel does not define. Each only where the compiler knows
+# it: a clang-built kernel's build refuses an option clang does not know.
+# On top of virtax's list, also quiet only for zig.o (never for our hand-written
+# C files): unused-function (std.Io vtable helpers emitted into host.c that this
+# module does not call) and declaration-after-statement (zig.h is generated C99,
+# whereas the kernel warns on C99 declarations after statements).
+CFLAGS_zig.o := -I$(src)/zig-kernel
+CFLAGS_zig.o += $(foreach quiet,unused-variable unused-but-set-variable unused-const-variable unused-function \
+		declaration-after-statement \
+		builtin-declaration-mismatch incompatible-library-redeclaration undef,\
+	$(call cc-disable-warning,$(quiet)))
