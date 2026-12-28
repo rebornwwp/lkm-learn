@@ -191,6 +191,36 @@ sudo rmmod hello_zig
             c/main.o + c/kernel_ops.o + zig.o ──LD + MODPOST(含 CONFIG_MODVERSIONS CRC)──> hello_zig.ko
 ```
 
+### 常见疑问：为什么用 Zig 而不是 Rust？Rust 不是更好吗？
+
+先给一个诚实的判断：**单论“内核模块语言的成熟度与官方支持”，Rust 确实是目前更强的选择**——Rust for Linux 自 **6.1** 起进入内核主线，有编译期借用检查带来的内存安全与并发安全（`Send`/`Sync`）、官方维护的 in-tree `kernel` crate，以及真实落地的驱动（如 Android binder 的 Rust 重写、Apple AGX GPU 驱动）。如果目标是“在现代内核上写一个能并入主线、长期维护的生产级驱动”，选 Rust 通常更稳妥。
+
+但本项目选 Zig 有几个非常具体、且已在本机环境核实过的原因：
+
+1. **本项目的目标就是复现 `virtax` 的 Zig 内核模块技术**：需求明确指定用 Zig 0.17.1、严格对齐 `virtax/worker/kernel` 的结构与编译链路，而 `virtax` 本身就是一个 Zig 项目。这是一次针对特定技术路线的学习与复现，不是“所有语言里挑最优”的通用选型。
+2. **决定性现实原因：本客户机内核是 `5.15.0-208-generic`，早于 Rust for Linux，根本没有 Rust 支持**。实测确认：该内核配置里没有 `CONFIG_RUST`、内核头目录里没有 `rust/`、`scripts/Makefile.build` 里 0 处 rust 引用。Rust 支持是 6.1（2022 年）才进主线的，5.15（2021 年 LTS）没有。要写 Rust 模块，就得把客户机换成 ≥6.1 且开启 `CONFIG_RUST=y` 的内核，还要装**与内核严格版本匹配的特定 nightly `rustc`** + `bindgen`（依赖 libclang）+ `rustfmt` 等；而且 Rust for Linux 主要面向 **in-tree（内核源码树内）** 模块，**out-of-tree（树外）Rust 模块目前支持仍很有限**。这是一次相当大的环境改造。
+3. **Zig→C 这条路能在“任何原装内核”上跑，只需 headers + gcc，不用改内核**：因为它最终产出的是普通 C，交给内核现成的 Kbuild/gcc 编译即可。实测客户机已有 gcc 11.4.0，整个流程零内核改动。这正是它对树外模块、旧内核、发行版原装内核的最大实用优势。
+4. **工具链极轻**：Zig 是单个自包含二进制（本机约 177MB，内置 clang/LLVM、开箱即交叉编译），不需要 rustup/cargo/nightly 版本锁定/bindgen/libclang。实测本机 `rustc`/`cargo`/`rustup`/`bindgen` 均未安装。本项目甚至连构建脚本都用 bash 替代了 `virtax` 的 `build.rs`，做到全程零 Rust 依赖。
+
+#### Zig 与 Rust 写内核模块的客观取舍
+
+| 维度 | Rust（Rust for Linux） | Zig（本项目 Zig→C→Kbuild） |
+| --- | --- | --- |
+| 编译期内存/并发安全 | **更强**：借用检查、所有权、`Send`/`Sync` 在编译期杜绝数据竞争与 use-after-free（safe 代码内） | 较弱：无借用检查；内核态用 `ReleaseSmall` + `no_panic` 关掉了运行时安全检查，靠切片边界、`errdefer` 和人工生命周期/锁纪律 |
+| 内核官方支持 | **主线支持**（≥6.1，`CONFIG_RUST`，in-tree `kernel` crate，真实驱动） | 无官方支持，`virtax` 属于先行实验；但 C 后端技巧可绕开内核支持限制 |
+| 能否在旧/原装内核上跑 | 需要内核本身带 Rust 支持（≥6.1 + `CONFIG_RUST`） | **可以**：产出普通 C，任何有 headers+gcc 的内核都能编（本例 5.15 实测通过） |
+| 工具链重量 | rustc + cargo + bindgen(libclang) + rustfmt，且版本被内核严格锁定 | 单个自包含 `zig` 二进制，内置 C 编译器与交叉编译 |
+| C 互操作 | `bindgen` 生成绑定 + `rust/helpers.c` 处理宏 | 平坦 `extern fn` + `callconv(.c)` 直接对接，薄 C 封装处理宏 |
+| 语言上手与迭代 | 学习曲线陡（生命周期/traits），大项目收益高，编译偏慢 | 语言小而显式、`comptime`、无隐藏控制流，上手快、迭代快 |
+| 生态成熟度（内核方向） | **明显领先**，有内核维护者背书与持续演进 | 实验阶段，社区案例少 |
+
+#### 什么时候该选 Rust，什么时候这套 Zig 方案更合适？
+
+- **选 Rust**：目标是 ≥6.1（最好 6.6/6.12 等 LTS）且开启 `CONFIG_RUST` 的内核、要写能并入主线的驱动、追求最强编译期安全、团队已熟悉 Rust、做长期维护的内核子系统。
+- **选本项目这套 Zig 方案**：要在**不重编内核**的前提下给原装/较旧内核（如本例 5.15）写树外模块、想要极轻工具链、复现 `virtax` 技术、模块小且 C 边界薄、追求快速迭代与学习。
+
+一句话：**不是“Zig 全面优于 Rust”，而是“在本项目的目标（Zig 0.17.1 + 对齐 virtax + 在原装 5.15 客户机上零内核改动跑通）下，Zig→C 是务实路线；换 Rust 则需要另一套带 Rust 支持的内核和更重的锁定工具链，也不是本演示要复现的东西。”** 如果后续想对比，完全可以另起一个 ≥6.1 + `CONFIG_RUST` 的客户机再做一版 Rust 模块。
+
 ---
 
 ## 3. 目录结构：与 `virtax/worker/kernel` 逐项对照
