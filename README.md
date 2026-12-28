@@ -20,7 +20,7 @@
 
 本目录是一套**已在当前机器实际跑通**的 QEMU + Ubuntu 22.04（jammy）环境，并在虚拟机内成功完成了 `hello_lkm.ko` 的编译、`insmod` 加载、`lsmod`/`dmesg` 验证、`rmmod` 卸载以及重启后重新加载。
 
-源码仓库：**https://github.com/rebornwwp/qemu-learn**
+源码仓库：**https://github.com/rebornwwp/lkm-learn**
 
 实测结果：
 
@@ -188,7 +188,7 @@ rm -f images/ubuntu-lkm.qcow2
 
 ### 哪些文件会推送到 GitHub？（`.gitignore` 与全新 clone 说明）
 
-仓库地址：`https://github.com/rebornwwp/qemu-learn`（公开仓库）。
+仓库地址：`https://github.com/rebornwwp/lkm-learn`（公开仓库）。
 
 仓库里**只提交源码、脚本和小文本文件**，以下内容通过 `.gitignore` 排除，不会被提交：
 
@@ -207,8 +207,8 @@ sudo apt-get update
 sudo apt-get install -y qemu-system-x86 qemu-utils curl openssh-client netcat-openbsd python3
 
 # 2. 克隆仓库
-git clone https://github.com/rebornwwp/qemu-learn.git
-cd qemu-learn
+git clone https://github.com/rebornwwp/lkm-learn.git
+cd lkm-learn
 
 # 3. 一条命令启动：会自动下载并校验镜像、生成专用 SSH 密钥、生成 seed.iso 和 overlay、启动 QEMU
 ./start-vm.sh
@@ -738,4 +738,4 @@ qemu-system-x86_64 -machine pc,accel=tcg -m 2048 -smp 2 \
   -nographic
 ```
 
-# qemu-learn
+# lkm-learn
