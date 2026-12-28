@@ -751,7 +751,7 @@ qemu-system-x86_64 -machine pc,accel=tcg -m 2048 -smp 2 \
 
 它的目录结构、`zig-as-c` 编译参数、`compiler` 编译器选择脚本和 Kbuild 构建链路均严格对齐 [`boxd-sh/virtax`](https://github.com/boxd-sh/virtax/tree/main/worker/kernel) 的 `worker/kernel`：
 
-- **主要逻辑在 Zig**（`zig-lkm/zig/`：结构体方法、切片、错误联合、`errdefer`、字符串格式化），不直接 `@cImport` 内核头；
+- **主要逻辑在 Zig**（`zig-lkm/zig/`：结构体方法、切片、错误联合、`errdefer`、字符串格式化）。Zig 0.17.1 中 C→Zig 的官方翻译工具是 `zig translate-c`（0.16.0 时代的旧内置 C 导入函数已在 0.17.1 移除）；本项目按 `virtax` 架构不对内核头做 C→Zig 翻译，而是在 Zig 里用 `extern fn` 声明调用薄 C 封装；
 - **薄 C 胶水层**（`zig-lkm/c/`）：负责 `module_init`/`module_exit`、`MODULE_LICENSE("GPL")`、`pr_info`/`kmalloc`/`kfree` 封装与 ABI 版本号检查；
 - **编译链路**：宿主机用 `zig build-obj -ofmt=c` 把 Zig 转成 `host.c` → SSH 传给 QEMU 客户机 → 客户机用自己的内核头文件和 `gcc 11.4.0` 跑 Kbuild 链接成 `hello_zig.ko`；
 - **安全防线**：移植了 `virtax` 的函数签名宽度比对、ABI 版本号运行时校验、栈帧深度（≤ `CONFIG_FRAME_WARN`）与内核禁用 SSE/x87 指令检查，均做过真实正/负向测试。

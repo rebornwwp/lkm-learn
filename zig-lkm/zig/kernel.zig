@@ -1,7 +1,8 @@
 //! Zig's view of the kernel: plain `extern fn` declarations of the thin C
 //! wrappers in c/kernel_ops.c, plus ergonomic Zig wrappers around them.
-//! Same convention as virtax's zig/kernel.zig: no @cImport of kernel headers,
-//! only flat C ABI functions and (where needed later) `opaque {}` pointers.
+//! Same convention as virtax's zig/kernel.zig: no translation/import of kernel
+//! C headers (in Zig 0.17.1 C->Zig translation is `zig translate-c`, which we do
+//! not run on kernel headers); only flat C ABI functions and `opaque {}` pointers.
 
 pub const E = struct {
     pub const PERM = 1;

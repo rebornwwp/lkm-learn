@@ -83,15 +83,16 @@ sudo rmmod hello_zig
 ## 本文目录
 
 - 1. 实测结论与运行环境
-- 2. 先澄清概念：`zig translate-c` 不是我们要用的东西
+- 2. 先澄清概念：C→Zig（`zig translate-c`）与 Zig→C（`zig build-obj -ofmt=c`）方向不同
 - 3. 目录结构：与 `virtax/worker/kernel` 逐项对照
-- 4. `zig-as-c` 编译参数逐条解释（内核态红线）
-- 5. 核心源码讲解
-- 6. 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
-- 7. 构建脚本与 Kbuild 细节说明
-- 8. 完整实测记录（正向 + 逆向验证）
-- 9. 日常使用与手动交互命令速查
-- 10. 踩坑与排错清单
+- 4. 哪些代码是 Zig 翻译生成的？有没有标注？（重点说明）
+- 5. `zig-as-c` 编译参数逐条解释（内核态红线）
+- 6. 核心源码讲解
+- 7. 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
+- 8. 构建脚本与 Kbuild 细节说明
+- 9. 完整实测记录（正向 + 逆向验证）
+- 10. 日常使用与手动交互命令速查
+- 11. 踩坑与排错清单
 
 ---
 
@@ -120,26 +121,48 @@ sudo rmmod hello_zig
 
 ---
 
-## 2. 先澄清概念：`zig translate-c` 不是我们要用的东西
+## 2. 先澄清概念：C→Zig（`zig translate-c`）与 Zig→C（`zig build-obj -ofmt=c`）方向不同
 
-很多人第一反应是用 `zig translate-c`，这里必须区分清楚：
+在 Zig 里，“C 和 Zig 互转”有两个**方向完全相反**的操作，使用的命令也完全不同，必须先分清楚：
 
-| 工具/命令 | 方向 | 在 `virtax` / 本项目中的角色 |
-| --- | --- | --- |
-| `zig translate-c` | **C → Zig** | 把 `.h`/`.c` 翻译成 Zig 语法（类似 `@cImport`），**不是**我们的链路 |
-| `zig build-obj -ofmt=c` | **Zig → C** | Zig 编译器的 **C 后端（C backend）**，把 Zig 源码输出成等价的 C 文件 `host.c` |
+| 转换方向 | 命令/工具 | 作用与版本差异 | 在本项目中的角色 |
+| --- | --- | --- | --- |
+| **C → Zig**（把 C 头文件/源码翻译成 Zig 代码） | **`zig translate-c`** | **Zig 0.17.1 官方的 C→Zig 翻译方式**。在 **0.16.0 及更早版本**，常见做法是在 Zig 代码里使用编译器内置的 C 头文件导入函数做编译期内联翻译；到了 **0.17.1**，该内置函数已被编译器**彻底移除**，C 头文件翻译统一改用独立的 `zig translate-c` 子命令完成 | 这是把 C 变成 Zig 的方向，**不是**本模块把 Zig 逻辑变成 C 的链路；本项目构建链路不调用它 |
+| **Zig → C**（把 Zig 源码翻译成 C 代码） | **`zig build-obj -ofmt=c`** | Zig 编译器的 **C 后端（C backend）**，把 `.zig` 源码输出成等价的 `.c` 文件（本项目输出为 `host.c`） | **本项目的核心链路**：在 `zig-as-c` 参数配合下生成 `host.c`，再交给内核 Kbuild 编译 |
 
-### 为什么 `virtax` 不让 Zig 直接 `@cImport` 内核头文件？
+### Zig 0.16.0 与 0.17.1 在 C→Zig 翻译上的变化（已在本机 0.17.1 实测验证）
 
-`virtax` 采用的架构是 **Zig 完全不碰 Linux 内核头文件**，中间隔一层极薄的 C 封装：
+这个版本差异我们在本机 `/home/reborn/.zvm/0.17.1/zig`（`zig version` 输出 `0.17.1`）上做了两组对照实测，不是凭印象写的：
 
-1. **内核里的很多“函数”其实是宏或内联包装**：例如客户机 5.15 内核里 `printk` 是宏：
+1. **`zig translate-c` 子命令实测可用（退出码 `0`）**：`zig help` 输出中明确列出 `translate-c      Convert C code to Zig code`。新建一个只含一行 `int add_one(int x);` 的 `demo.h`，执行：
+   ```bash
+   zig translate-c demo.h
+   ```
+   实际生成的 Zig 代码开头如下（真实输出原样摘录）：
+   ```zig
+   const __root = @This();
+   pub const __builtin = @import("std").zig.c_translation.builtins;
+   pub const __helpers = @import("std").zig.c_translation.helpers;
+   pub extern fn add_one(x: c_int) c_int;
+   ```
+   生成的文件尾部还能看到 `pub const __VERSION__ = "Aro aro-zig";`——这说明 **Zig 0.17.1 的 `translate-c` 底层已经换成了纯 Zig 编写的 Aro C 前端**，不再是旧版本内置方案依赖的 libclang。如果要离线翻译一批头文件给 Zig 用，标准做法就是执行 `zig translate-c xxx.h > xxx.zig`，然后在 Zig 里 `@import("xxx.zig")`。
+2. **0.16.0 时代的内置 C 导入方式在 0.17.1 已被移除**：写了一个使用旧内置 C 导入函数（搭配内置 include 函数引入 `<stdio.h>`）的测试 `.zig` 文件，用本机 0.17.1 执行 `zig build-obj` 编译，**直接报错退出（退出码 `1`）**，报错原文开头为：
+   ```text
+   error: invalid builtin function: ...
+   ```
+   （即编译器提示这是一个无效的内置函数——旧的 C 导入内置函数在 0.17.1 中已不存在。）所以在 Zig 0.17.1 里谈论 C 头文件翻译成 Zig 时，应当说 **`zig translate-c`**，而不能再按 0.16.0 的做法去写旧的编译器内置导入函数。
+
+### 那为什么本项目（以及 `virtax`）连 `zig translate-c` 也不用，不去翻译内核头文件？
+
+本项目遵循 `virtax` 的分层架构：**Zig 完全不翻译、也不包含 Linux 内核头文件**，而是在 `zig/kernel.zig` 里手写极少量 `extern fn` 声明，去调用 `c/kernel_ops.c` 里手写的薄 C 封装。原因有三点：
+
+1. **内核里的很多“函数”其实是宏或内联包装，即使把声明翻译成 Zig 也链接不上**：例如客户机 5.15 内核里 `printk` 是宏：
    ```c
    #define printk(fmt, ...) printk_index_wrap(_printk, fmt, ##__VA_ARGS__)
    ```
-   `Module.symvers` 里实际导出的符号是 `_printk`（`0x92997ed8 _printk vmlinux EXPORT_SYMBOL`），根本没有叫 `printk` 的可链接函数符号。在 Zig 里写 `extern fn printk(...)` 会在链接阶段直接报 undefined symbol。
-2. **内核头文件不是给普通用户态编译器前端设计的**：大量 GNU C 扩展、`__attribute__`、汇编内联、条件编译配置宏，直接喂给 Clang 前端（`@cImport` 底层是 libclang）既慢又容易炸。
-3. **清晰的安全边界**：所有碰内核 API（`pr_info`、`kmalloc`、`kfree`、`module_init`、`MODULE_LICENSE`）的地方都是几行短小的 C，一眼能审完；复杂的业务逻辑（状态机、数据结构、字符串处理、错误处理）全在内存安全、有 `slice`/`errdefer`/错误联合体的 Zig 里写。
+   `Module.symvers` 里实际导出的符号是 `_printk`（`0x92997ed8 _printk vmlinux EXPORT_SYMBOL`），根本没有叫 `printk` 的可链接函数符号。所以无论是手写 `extern fn printk(...)`，还是用 `zig translate-c` 把声明翻成 `pub extern fn printk(...)`，链接进模块时都会因为找不到名为 `printk` 的符号而失败，必须经过 C 层调用 `pr_info` 宏展开（宏展开后调用的正是 `_printk`）。
+2. **内核头文件严重依赖内核 Kbuild 的宏上下文**：内核头里有海量条件编译（依赖内核构建时生成的 `include/generated/autoconf.h`）、GNU C 扩展、`__attribute__` 和特定编译参数。用 `zig translate-c` 单独离线翻译内核头，很难完整复刻内核 Kbuild 传给预处理器的全部 `-D` 宏和包含路径，翻译出的结构体布局或内联函数极易与运行中的内核 ABI 不一致。手写我们只需要的那几个简单参数/返回值原型（`const char *`、`u64`、`void *`），反而最简单、最可控。
+3. **清晰的安全边界**：所有碰内核 API（`pr_info`、`kmalloc`、`kfree`、`module_init`、`MODULE_LICENSE`）的地方都是几行短小的 C，一眼能审完；复杂的业务逻辑（状态机、数据结构、字符串处理、错误处理）全在内存安全、有 `slice`/`errdefer`/错误联合体的 Zig 里写。两边只靠宽度明确的 `hello_zig_*` C 函数签名通信（并由 `tools/check_externs.py` 自动校验）。
 
 整体分层架构：
 
@@ -203,6 +226,29 @@ zig-lkm/
 └── README.md                # 本文件：zig-lkm 完整开发、构建原理与实测文档
 ```
 
+> 关于**哪些代码是 Zig 翻译生成的、`host.c` 在哪里、有没有标注、怎么辨认**，本文下一章（**第 4 章**）做了集中、完整的说明。
+
+与 `virtax` 的对应关系及**有意删改**的地方：
+
+| `virtax/worker/kernel` | 本项目 `zig-lkm` | 说明 |
+| --- | --- | --- |
+| `compiler`、`zig-as-c`、`zig-kernel/` | 原样复用 | `zig-as-c` 保持 x86_64 参数原样（**不加 `-j1`**，理由见 `virtax` 注释及下文） |
+| `Makefile`、`Kbuild`、`zig.c` | 同机制微调 | 模块名改为 `hello_zig`，链接对象列表改为 `c/main.o c/kernel_ops.o zig.o`；`Kbuild` 额外只对 `zig.o` 屏蔽 `unused-function` 和 `declaration-after-statement`（`zig.h` 会带未调用的 `std.Io` vtable 辅助函数，且是 C99 声明风格，而手写的 `c/*.c` 仍然严格检查） |
+| `build.rs`（Rust 构建脚本） | `build.sh`（bash） | 用户要求不引入 Rust 工具链；完整保留 `build.rs` 的核心步骤：拷贝固定 `SOURCES` 到干净构建目录 → 强制 `zig version == 0.17.1` → 解析 `zig-as-c` 调 `zig ... -femit-bin=.../host.c zig/host.zig` → 签名校验 → `make ... modules` → 栈帧检查 |
+| `src/externs.rs` | `tools/check_externs.py` | Python 等价实现，并额外修复了 C 块注释/行注释里含 `(`、`;` 或前缀名时污染相邻声明解析的问题（有专门回归测试） |
+| `src/frames.rs` | `tools/check_frames.py` | Python 等价实现 x86-64 AT&T 反汇编栈帧累加器（含 `push` 挂起计数、gcc 对齐栈保留寄存器 `%r8`~`%r15` 追踪、`.cold` 函数合并），原版单元测试原样搬入并通过 |
+| `arm64/`、`hooks.h`、`VIRTAX_TEST_HOOKS`、`version.h`、自研页表/缺页处理代码 | 不引入 | 那些是 `virtax` 内存分配器/页表钩子专有的测试与版本机制；我们只需它的**内核模块骨架与编译链路** |
+
+`zig-kernel/` 里那 6 个小头文件（`stdarg.h`、`stddef.h`、`stdint.h`、`stdbool.h`、`limits.h`、`float.h`）的作用：内核编译环境没有 glibc 开发头文件，而 `zig.h` 会 `#include <stdarg.h>`、`<stdint.h>` 等。`zig-kernel/` 通过 `-I$(src)/zig-kernel` 提供桥接到 `<linux/...>`（如 `<linux/stddef.h>`、`<linux/types.h>`）的极简替代头，让 `host.c` + `zig.h` 能在内核编译环境里顺畅通过。
+
+---
+
+## 4. 哪些代码是 Zig 翻译生成的？有没有标注？（重点说明）
+
+一句话结论：**模块里由 Zig 翻译（`zig build-obj -ofmt=c`）生成的 C 代码就是那个 `host.c` 文件**。它**不在 git 源码目录里**（属于构建产物，每次构建重新生成），并且 **`host.c` 文件本身没有任何“由 Zig 生成”的注释标注**（实测全文件 **0 行注释**）。不过通过下面三层标注/辨认方式（**文件边界标注 → `.ko` 的 DWARF 行号标注 → 符号命名与宏映射标注**），可以 100% 精确知道哪部分代码来自 Zig、哪部分来自手写 C。
+
+### 4.1 文件层面：哪些是手写的，哪些是 Zig 翻译的？（文件边界标注）
+
 > **注意：为什么在上面源码目录里看不到 `host.c`？它是 Zig 翻译后的代码吗？**
 >
 > 是的，**`host.c` 就是由 Zig 翻译（`zig build-obj -ofmt=c`）生成的 C 代码**。它是构建产物，按惯例**不提交到 git**（已被 `.gitignore` 的 `zig-lkm/build/` 规则忽略），每次构建由 `build.sh` 现场重新生成。生成后它实际存在于两个位置：
@@ -226,22 +272,83 @@ zig-lkm/
 > | `build/module/` 下的 `.o`、`.ko`、`Module.symvers`、`modules.order` | 客户机 Kbuild 编译/链接产物 | 全部由编译器/`modpost` 生成，不入 git |
 > | 客户机构建目录里的 `hello_zig.mod.c` | **内核 Kbuild 的 `modpost` 自动生成**（放 `MODULE_LICENSE`、vermagic、模块参数表等元数据） | **注意：它不是 Zig 翻译的代码**，是内核构建系统给每个模块自动生成的样板文件 |
 
-与 `virtax` 的对应关系及**有意删改**的地方：
+补充查看实际生成文件位置的命令（宿主机上可直接执行）：
 
-| `virtax/worker/kernel` | 本项目 `zig-lkm` | 说明 |
-| --- | --- | --- |
-| `compiler`、`zig-as-c`、`zig-kernel/` | 原样复用 | `zig-as-c` 保持 x86_64 参数原样（**不加 `-j1`**，理由见 `virtax` 注释及下文） |
-| `Makefile`、`Kbuild`、`zig.c` | 同机制微调 | 模块名改为 `hello_zig`，链接对象列表改为 `c/main.o c/kernel_ops.o zig.o`；`Kbuild` 额外只对 `zig.o` 屏蔽 `unused-function` 和 `declaration-after-statement`（`zig.h` 会带未调用的 `std.Io` vtable 辅助函数，且是 C99 声明风格，而手写的 `c/*.c` 仍然严格检查） |
-| `build.rs`（Rust 构建脚本） | `build.sh`（bash） | 用户要求不引入 Rust 工具链；完整保留 `build.rs` 的核心步骤：拷贝固定 `SOURCES` 到干净构建目录 → 强制 `zig version == 0.17.1` → 解析 `zig-as-c` 调 `zig ... -femit-bin=.../host.c zig/host.zig` → 签名校验 → `make ... modules` → 栈帧检查 |
-| `src/externs.rs` | `tools/check_externs.py` | Python 等价实现，并额外修复了 C 块注释/行注释里含 `(`、`;` 或前缀名时污染相邻声明解析的问题（有专门回归测试） |
-| `src/frames.rs` | `tools/check_frames.py` | Python 等价实现 x86-64 AT&T 反汇编栈帧累加器（含 `push` 挂起计数、gcc 对齐栈保留寄存器 `%r8`~`%r15` 追踪、`.cold` 函数合并），原版单元测试原样搬入并通过 |
-| `arm64/`、`hooks.h`、`VIRTAX_TEST_HOOKS`、`version.h`、自研页表/缺页处理代码 | 不引入 | 那些是 `virtax` 内存分配器/页表钩子专有的测试与版本机制；我们只需它的**内核模块骨架与编译链路** |
+```bash
+ls -la /home/reborn/qemu-lkm-demo/zig-lkm/build/module/host.c
+# 查看它的前两行（注意：原文件没有任何生成者注释）：
+head -n 2 /home/reborn/qemu-lkm-demo/zig-lkm/build/module/host.c
 
-`zig-kernel/` 里那 6 个小头文件（`stdarg.h`、`stddef.h`、`stdint.h`、`stdbool.h`、`limits.h`、`float.h`）的作用：内核编译环境没有 glibc 开发头文件，而 `zig.h` 会 `#include <stdarg.h>`、`<stdint.h>` 等。`zig-kernel/` 通过 `-I$(src)/zig-kernel` 提供桥接到 `<linux/...>`（如 `<linux/stddef.h>`、`<linux/types.h>`）的极简替代头，让 `host.c` + `zig.h` 能在内核编译环境里顺畅通过。
+# 想进客户机看客户机那边的生成物（在仓库根目录执行）：
+./ssh-vm.sh 'ls -la /home/ubuntu/hello_zig_build/host.c && head -n 2 /home/ubuntu/hello_zig_build/host.c'
+```
+
+**为什么不把 `host.c` 提交进 git，也不手工往它开头加注释？**
+- 它是 `build.sh` 每次调用 `zig build-obj -ofmt=c` 全量覆盖重写的中间产物，手工加进去的注释下次构建就会被冲掉；
+- 保持 `host.c` 与 Zig 编译器原始输出一字不差，方便随时和编译器直接输出做 `diff` 比对，同时行号也与 Zig 后端报告的源码位置严格一致；
+- 所以对它的“标注”统一放在包装它的 `zig.c` 头部注释、构建脚本日志和本文档里，而不是修改生成物。
 
 ---
 
-## 4. `zig-as-c` 编译参数逐条解释（内核态红线）
+### 4.2 二进制层面：用 DWARF 行号精确查 `.ko` 里的每个函数来自哪里（最权威）
+
+`host.c` 虽然不带注释头，但编译进 `.ko` 后保留了完整的 DWARF 调试信息，可以精确到“哪个源文件的第几行”来辨认机器指令的来源（以下在客户机 `/home/ubuntu/hello_zig_build` 下实测）。
+
+内核 Kbuild 编译时保留了 DWARF 调试信息，且我们的 `Makefile` 传了 `KCFLAGS='-ffile-prefix-map=$(CURDIR)=.'`，把构建路径映射成了 `./host.c`、`./c/main.c` 这样的相对路径。执行：
+
+```bash
+objdump -d -l hello_zig.ko
+```
+
+输出里每个函数标签下面紧跟的两行就是它的源文件与行号（以下是本次实测抓取的完整结果整理）：
+
+**第 1 组：来自 `./host.c` 的函数 = Zig 翻译后的代码（经 `zig.c` 编译成 `zig.o`）**
+
+| 函数符号名 | DWARF 定位（源文件:行号） | 它是什么 |
+| --- | --- | --- |
+| `hello_zig_start` | `./host.c:653` | 我们写的 `zig/host.zig` 导出的启动入口 |
+| `hello_zig_stop` | `./host.c:608` | 我们写的 `zig/host.zig` 导出的停止入口 |
+| `hello_zig_greet_count` | `./host.c:581` | 我们写的 `zig/host.zig` 导出的计数查询 |
+| `greeter_Greeter_greet__903` | `./host.c:737` | `zig/greeter.zig` 里 `Greeter.greet` 方法被编译成的内部 C 函数 |
+| `Io_Writer_unimplementedSendFile__1499`、`Io_Writer_failingRebase__1495`、`Io_Writer_noopFlush__1428`、`Io_Writer_writeAll__1444`、`Io_Writer_splatByteAll__1448`、`Io_Writer_alignBuffer__1462`、`Io_Writer_printIntAny__func_11__1883...`、`Io_Writer_fixedDrain__1500` 等 | `./host.c:2109` / `:2115` / `:2121` / `:2566` / ... | **Zig 标准库被连带生成进来的辅助代码**：`std.mem.printSentinel` 内部依赖 `std.Io.Writer` 接口表（vtable），C 后端把这些没被调用的 vtable 辅助函数也输出进了 `host.c` 并编进了 `zig.o`（这正是 `Kbuild` 的 `CFLAGS_zig.o` 要对 `zig.o` 屏蔽 `unused-function` 警告的原因！） |
+
+按 `objdump -d -l` 的源文件行号映射条目统计：整个 `.ko` 里有 **264 处映射到 `./host.c`**，手写 C 合计只有 **36 处**（`c/main.c` 15 处、`c/kernel_ops.c` 21 处）——约 **87%** 的指令行映射都来自 Zig 生成的代码，直观印证了“主要逻辑确实是 Zig 写的”。
+
+**第 2 组：来自 `./c/main.c` 的函数 = 手写 C 模块入口（不是 Zig 翻译的）**
+
+```text
+<init_module>     ==>  ./c/main.c:19    (c/main.c 里的 hello_zig_init 被 module_init 宏别名成 init_module)
+<cleanup_module>  ==>  ./c/main.c:37    (c/main.c 里的 hello_zig_exit 被 module_exit 宏别名成 cleanup_module)
+```
+
+**第 3 组：来自 `./c/kernel_ops.c` 的函数 = 手写 C 内核 API 薄封装（不是 Zig 翻译的）**
+
+```text
+<hello_zig_log_info>      ==>  ./c/kernel_ops.c:15
+<hello_zig_log_info_u64>  ==>  ./c/kernel_ops.c:20
+<hello_zig_log_err>       ==>  ./c/kernel_ops.c:25
+<hello_zig_kmalloc>       ==>  ./c/kernel_ops.c:30
+<hello_zig_kfree>         ==>  ./c/kernel_ops.c:35
+```
+
+### 4.3 符号命名层面：看 `__数字` 后缀和 `host.c` 里的 `#define` 映射宏（快速肉眼辨认）
+
+打开 `host.c` 第 443～449 行附近，可以看到 Zig C 后端专门给 `export` 符号生成了映射宏：
+
+```c
+#define host_hello_zig_greet_count__222 hello_zig_greet_count
+#define abi_hello_zig_abi_version__295 hello_zig_abi_version
+#define host_hello_zig_stop__221 hello_zig_stop
+#define host_hello_zig_start__220 hello_zig_start
+```
+
+规律总结：
+- **带 `__数字` 后缀的名字**（例如 `host_hello_zig_start__220`、`greeter_Greeter_greet__903`、`Io_Writer_writeAll__1444`）是 **Zig C 后端的内部命名格式**：`<Zig模块名>_<作用域路径>__<编译器内部编号>`。`nm hello_zig.ko` 里凡是带这种 `__编号` 后缀的小写/下划线函数，都是从 `host.c` 来的 Zig 翻译代码。
+- `export fn` 导出的符号（`hello_zig_start` 等 3 个函数 + `hello_zig_abi_version` 常量）因为名字太干净、看不出后缀，单看名字分不清——**这时用方法 A 的 `objdump -d -l` 或 `addr2line` 查行号最准**，它们都会指向 `./host.c`。
+
+---
+
+## 5. `zig-as-c` 编译参数逐条解释（内核态红线）
 
 `zig-as-c` 文件每行一个词（或以 `#` 开头的注释），`build.sh` 读出的参数依次传给 `zig`：
 
@@ -273,7 +380,7 @@ ReleaseSmall
 
 ---
 
-## 5. 核心源码讲解
+## 6. 核心源码讲解
 
 ### 1. Zig 如何“调用内核”：`zig/kernel.zig` + `c/kernel_ops.c`
 
@@ -385,7 +492,7 @@ export fn hello_zig_stop() callconv(.c) void { ... }
 
 ---
 
-## 6. 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
+## 7. 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
 
 `virtax` 的构建脚本不只是调一下编译器，它在编译前后做了三道防线。我们完整移植并做了真实负向测试：
 
@@ -446,7 +553,7 @@ module.ko: 20 functions read, 19 with a frame, 6 of them moving the stack pointe
 
 ---
 
-## 7. 构建脚本与 Kbuild 细节说明
+## 8. 构建脚本与 Kbuild 细节说明
 
 ### 1. `Makefile` 与 `compiler`：为什么要用“内核同款编译器”
 
@@ -478,7 +585,7 @@ modules:
 
 ---
 
-## 8. 完整实测记录（正向 + 逆向验证）
+## 9. 完整实测记录（正向 + 逆向验证）
 
 执行 `./zig-lkm/run-qemu.sh`（完整日志退出码 `EXIT_CODE=0`）的关键输出如下。
 
@@ -631,67 +738,9 @@ ALL CHECKS PASSED: Zig-generated logic loaded, greeted, freed and unloaded clean
 
 所有 Zig 高层抽象（结构体方法、切片、元组、错误联合、错误回滚）都被 C 后端展平成了普通 C 结构体和控制流，再交给内核自己的 gcc 11.4.0 按内核编译选项（`-fno-strict-aliasing`、retpoline/return thunk、栈保护、UBSAN 等）编译成原生内核机器码。
 
-### 5. 逆向证据 3：怎么精确辨认 `.ko` 里哪些代码是 Zig 翻译过来的？
-
-`host.c` 虽然不带注释头，但编译进 `.ko` 后有**两层硬标注**可以 100% 精确区分每一行机器指令的来源（在客户机 `/home/ubuntu/hello_zig_build` 下实测）。
-
-#### 方法 A（最权威）：用 DWARF 调试信息查每个函数来自哪个源文件哪一行
-
-内核 Kbuild 编译时保留了 DWARF 调试信息，且我们的 `Makefile` 传了 `KCFLAGS='-ffile-prefix-map=$(CURDIR)=.'`，把构建路径映射成了 `./host.c`、`./c/main.c` 这样的相对路径。执行：
-
-```bash
-objdump -d -l hello_zig.ko
-```
-
-输出里每个函数标签下面紧跟的两行就是它的源文件与行号（以下是本次实测抓取的完整结果整理）：
-
-**第 1 组：来自 `./host.c` 的函数 = Zig 翻译后的代码（经 `zig.c` 编译成 `zig.o`）**
-
-| 函数符号名 | DWARF 定位（源文件:行号） | 它是什么 |
-| --- | --- | --- |
-| `hello_zig_start` | `./host.c:653` | 我们写的 `zig/host.zig` 导出的启动入口 |
-| `hello_zig_stop` | `./host.c:608` | 我们写的 `zig/host.zig` 导出的停止入口 |
-| `hello_zig_greet_count` | `./host.c:581` | 我们写的 `zig/host.zig` 导出的计数查询 |
-| `greeter_Greeter_greet__903` | `./host.c:737` | `zig/greeter.zig` 里 `Greeter.greet` 方法被编译成的内部 C 函数 |
-| `Io_Writer_unimplementedSendFile__1499`、`Io_Writer_failingRebase__1495`、`Io_Writer_noopFlush__1428`、`Io_Writer_writeAll__1444`、`Io_Writer_splatByteAll__1448`、`Io_Writer_alignBuffer__1462`、`Io_Writer_printIntAny__func_11__1883...`、`Io_Writer_fixedDrain__1500` 等 | `./host.c:2109` / `:2115` / `:2121` / `:2566` / ... | **Zig 标准库被连带生成进来的辅助代码**：`std.mem.printSentinel` 内部依赖 `std.Io.Writer` 接口表（vtable），C 后端把这些没被调用的 vtable 辅助函数也输出进了 `host.c` 并编进了 `zig.o`（这正是 `Kbuild` 的 `CFLAGS_zig.o` 要对 `zig.o` 屏蔽 `unused-function` 警告的原因！） |
-
-按 `objdump -d -l` 的源文件行号映射条目统计：整个 `.ko` 里有 **264 处映射到 `./host.c`**，手写 C 合计只有 **36 处**（`c/main.c` 15 处、`c/kernel_ops.c` 21 处）——约 **87%** 的指令行映射都来自 Zig 生成的代码，直观印证了“主要逻辑确实是 Zig 写的”。
-
-**第 2 组：来自 `./c/main.c` 的函数 = 手写 C 模块入口（不是 Zig 翻译的）**
-
-```text
-<init_module>     ==>  ./c/main.c:19    (c/main.c 里的 hello_zig_init 被 module_init 宏别名成 init_module)
-<cleanup_module>  ==>  ./c/main.c:37    (c/main.c 里的 hello_zig_exit 被 module_exit 宏别名成 cleanup_module)
-```
-
-**第 3 组：来自 `./c/kernel_ops.c` 的函数 = 手写 C 内核 API 薄封装（不是 Zig 翻译的）**
-
-```text
-<hello_zig_log_info>      ==>  ./c/kernel_ops.c:15
-<hello_zig_log_info_u64>  ==>  ./c/kernel_ops.c:20
-<hello_zig_log_err>       ==>  ./c/kernel_ops.c:25
-<hello_zig_kmalloc>       ==>  ./c/kernel_ops.c:30
-<hello_zig_kfree>         ==>  ./c/kernel_ops.c:35
-```
-
-#### 方法 B（快速肉眼辨认）：看符号命名后缀和 `host.c` 里的 `#define` 宏映射
-
-打开 `host.c` 第 443～449 行附近，可以看到 Zig C 后端专门给 `export` 符号生成了映射宏：
-
-```c
-#define host_hello_zig_greet_count__222 hello_zig_greet_count
-#define abi_hello_zig_abi_version__295 hello_zig_abi_version
-#define host_hello_zig_stop__221 hello_zig_stop
-#define host_hello_zig_start__220 hello_zig_start
-```
-
-规律总结：
-- **带 `__数字` 后缀的名字**（例如 `host_hello_zig_start__220`、`greeter_Greeter_greet__903`、`Io_Writer_writeAll__1444`）是 **Zig C 后端的内部命名格式**：`<Zig模块名>_<作用域路径>__<编译器内部编号>`。`nm hello_zig.ko` 里凡是带这种 `__编号` 后缀的小写/下划线函数，都是从 `host.c` 来的 Zig 翻译代码。
-- `export fn` 导出的符号（`hello_zig_start` 等 3 个函数 + `hello_zig_abi_version` 常量）因为名字太干净、看不出后缀，单看名字分不清——**这时用方法 A 的 `objdump -d -l` 或 `addr2line` 查行号最准**，它们都会指向 `./host.c`。
-
 ---
 
-## 9. 日常使用与手动交互命令速查
+## 10. 日常使用与手动交互命令速查
 
 在**宿主机**（仓库根目录 `/home/reborn/qemu-lkm-demo`）：
 
@@ -716,7 +765,7 @@ KERNELDIR=/lib/modules/$(uname -r)/build ./zig-lkm/build.sh
 cd /home/ubuntu/hello_zig_build
 
 sudo insmod ./hello_zig.ko                  # 默认 who="world"，Zig 打印 2 次问候
-sudo insmod ./hello_zig.ko who="Zig世界"     # UTF-8 中文也可传（限制：1~63 字节，且不能含 0x20/0xA0 等被内核当空白的字节，见第 10 章踩坑表）
+sudo insmod ./hello_zig.ko who="Zig世界"     # UTF-8 中文也可传（限制：1~63 字节，且不能含 0x20/0xA0 等被内核当空白的字节，见第 11 章踩坑表）
 cat /sys/module/hello_zig/parameters/who    # 查看模块参数
 sudo lsmod | grep hello_zig
 sudo dmesg | tail -n 10                     # 必须加 sudo（dmesg_restrict=1）
@@ -725,7 +774,7 @@ sudo rmmod hello_zig                        # 调用 Zig 的 hello_zig_stop -> G
 sudo dmesg | tail -n 3                      # 看到 Goodbye from Zig! Total greetings sent: 2
 ```
 
-## 10. 踩坑与排错清单
+## 11. 踩坑与排错清单
 
 | 现象 | 原因与解决方法 |
 | --- | --- |
