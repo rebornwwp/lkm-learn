@@ -1,0 +1,31 @@
+# ---- 安全红线：私钥绝不提交（start-vm.sh 会自动生成新密钥） ----
+keys/
+*.pem
+id_rsa
+id_ed25519
+
+# ---- 运行时临时状态（pid / socket / 自动生成的 ssh_config，含本机绝对路径） ----
+run/
+
+# ---- 大体积虚拟机磁盘镜像（GitHub 单文件上限 100MB，且属二进制产物） ----
+images/*.img
+images/*.qcow2
+*.qcow2
+*.raw
+*.img
+
+# ---- 离线练手临时目录（内含 64MB 稀疏 raw 镜像） ----
+playground/
+
+# ---- 脚本启动时自动生成的缓存 / 第三方工具二进制（start-vm.sh 自动重建） ----
+seed/
+tools/
+
+# ---- 内核模块编译产物 ----
+*.o
+*.ko
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+.*.cmd

@@ -1,0 +1,24 @@
+[lkm] Copying module source to guest:~/hello_lkm/ ...
+[guest] Build environment ready for kernel 5.15.0-208-generic
+[lkm] Building hello_lkm.ko inside guest ...
+make -C /lib/modules/5.15.0-208-generic/build M=/home/ubuntu/hello_lkm modules
+make[1]: Entering directory '/usr/src/linux-headers-5.15.0-208-generic'
+warning: the compiler differs from the one used to build the kernel
+  The kernel was built by: gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+  You are using:           gcc (Ubuntu 11.4.0-1ubuntu1~22.04.5) 11.4.0
+  CC [M]  /home/ubuntu/hello_lkm/hello_lkm.o
+  MODPOST /home/ubuntu/hello_lkm/Module.symvers
+  CC [M]  /home/ubuntu/hello_lkm/hello_lkm.mod.o
+  LD [M]  /home/ubuntu/hello_lkm/hello_lkm.ko
+  BTF [M] /home/ubuntu/hello_lkm/hello_lkm.ko
+Skipping BTF generation for /home/ubuntu/hello_lkm/hello_lkm.ko due to unavailability of vmlinux
+make[1]: Leaving directory '/usr/src/linux-headers-5.15.0-208-generic'
+[lkm] Loading module with insmod and checking kernel ring buffer ...
+--- lsmod | grep hello_lkm ---
+hello_lkm              16384  0
+--- /sys/module/hello_lkm ---
+drwxr-xr-x 5 root root 0 Dec 28 14:11 /sys/module/hello_lkm
+--- dmesg ---
+[   95.254570] hello_lkm: loading out-of-tree module taints kernel.
+[   95.256153] hello_lkm: module verification failed: signature and/or required key missing - tainting kernel
+[   95.261546] hello_lkm: Hello, world! (from QEMU Ubuntu kernel module)

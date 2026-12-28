@@ -20,6 +20,8 @@
 
 本目录是一套**已在当前机器实际跑通**的 QEMU + Ubuntu 22.04（jammy）环境，并在虚拟机内成功完成了 `hello_lkm.ko` 的编译、`insmod` 加载、`lsmod`/`dmesg` 验证、`rmmod` 卸载以及重启后重新加载。
 
+源码仓库：**https://github.com/rebornwwp/qemu-learn**
+
 实测结果：
 
 - 虚拟机系统：`Ubuntu 22.04.5 LTS`
@@ -183,6 +185,39 @@ qemu-lkm-demo/
 rm -f images/ubuntu-lkm.qcow2
 ./start-vm.sh
 ```
+
+### 哪些文件会推送到 GitHub？（`.gitignore` 与全新 clone 说明）
+
+仓库地址：`https://github.com/rebornwwp/qemu-learn`（公开仓库）。
+
+仓库里**只提交源码、脚本和小文本文件**，以下内容通过 `.gitignore` 排除，不会被提交：
+
+- `keys/`：**SSH 私钥安全红线，不管多小都绝不传公开仓库**。
+- `images/*.img`、`images/*.qcow2`、`*.raw` 等：700MB～1.3GB 的虚拟机镜像（超 GitHub 100MB 限制）及二进制盘；`images/SHA256SUMS`（7KB 校验清单）会提交。
+- `run/`：运行时的 pid、monitor socket、含本机绝对路径的 `ssh_config`。
+- `seed/`、`tools/`：`start-vm.sh` 每次启动都会自动重新生成的配置和第三方工具缓存。
+- `playground/`：本地 `qemu-img` 离线练手目录（含 64MB 稀疏 raw 镜像）。
+- `*.o`、`*.ko`、`Module.symvers` 等内核模块编译产物。
+
+**从 GitHub 全新 clone 后如何直接跑起来**（被忽略的文件全部由 `start-vm.sh` 自动补齐）：
+
+```bash
+# 1. 准备宿主机依赖（Ubuntu 宿主机，如 WSL2 Ubuntu 22.04）
+sudo apt-get update
+sudo apt-get install -y qemu-system-x86 qemu-utils curl openssh-client netcat-openbsd python3
+
+# 2. 克隆仓库
+git clone https://github.com/rebornwwp/qemu-learn.git
+cd qemu-learn
+
+# 3. 一条命令启动：会自动下载并校验镜像、生成专用 SSH 密钥、生成 seed.iso 和 overlay、启动 QEMU
+./start-vm.sh
+
+# 4. 编译并在客户机内 insmod hello_lkm.ko
+./run-lkm.sh
+```
+
+> 注意：如果你是从 git 仓库 clone 下来的，脚本文件可能未带可执行位（`git` 默认会保留提交的 `+x` 权限，若异常可用 `chmod +x *.sh` 修复）。镜像下载需要能访问 `cloud-images.ubuntu.com` 的网络。
 
 ---
 
