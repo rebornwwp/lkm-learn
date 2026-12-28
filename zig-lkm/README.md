@@ -490,6 +490,65 @@ export fn hello_zig_stop() callconv(.c) void { ... }
 - `std.mem.span(who)` 把 NUL 结尾的 `const char *` 转成 Zig `[]const u8` 切片，`Greeter.create` 再检查长度（非空且 `< 64` 字节）并用 `@memcpy` 拷进结构体自己的定长缓冲区 `name_buf`，不依赖模块参数内存在卸载前的生命周期。
 - C 的模块入口 `c/main.c` 负责 `module_init`/`module_exit`/`MODULE_LICENSE("GPL")`，并在调用 `hello_zig_start` **之前**先比对 `hello_zig_abi_version` 与 `HELLO_ZIG_ABI` 宏是否相等。
 
+### 4. 内核接口用多了，`c/` 封装会不会“爆炸”？（含 3 组真实实验与对策）
+
+**直接结论：如果机械地按“1 个内核函数 → 1 个 C 包装函数”去包，数量确实会线性增长，而且每个接口要同步改 3 个地方（`c/*.c` 实现、`c/*.h` 原型、`zig/kernel.zig` 的 `extern fn`）。但真实项目里并不是每个内核接口都需要 C 包装，也不能乱包。** 下面用 `virtax` 真实代码和本机 3 组实测实验说明边界。
+
+#### 先看 `virtax` 自己的真实规模
+
+`virtax` 并没有把所有逻辑都写成薄转发：
+- 它的 `zig/kernel.zig` 里有 **108 个 `extern fn`**，**全部带 `virtax_` 前缀**（没有一个直接 `extern` 内核符号）；
+- 它的 `c/` 目录也没有把所有封装塞进一个文件，而是按子系统拆成了 **14 个 `.c`/`.h` 文件（不含 LICENSE 共约 2900 行）**：`lock.c`（54 行，9 个函数）、`heap.c`（69 行，9 个函数）、`page.c`、`memory.c`、`file.c`、`inode.c`、`store.c` 等。
+
+为什么 `virtax` 连 `mutex_lock` 都要包一层？看它的 `c/lock.c` 和 `c/heap.c` 就明白了，那里装的**不是纯转发，而是 C 专属语义**：
+- `virtax_lock` 锁的是 `static DEFINE_MUTEX(virtax_mutex);`——一个用 C 宏静态初始化在 C 文件里的全局锁（Zig 里没法直接写 `DEFINE_MUTEX` 宏，也不用关心 `struct mutex` 在不同内核 `.config` 下的字节大小）；
+- `virtax_alloc(size)` 调的是 `kvzalloc(size, GFP_KERNEL)`——隐藏了 `GFP_KERNEL` 宏常量和 `kvzalloc` 内联函数逻辑，且只暴露“分配策略”而不是把 `kmalloc`/`kcalloc`/`kvmalloc`/`vzalloc` 全包一遍；
+- `virtax_copy_to_user(u64 to, ...)` 做了 `(void __user *)(uintptr_t)to` 地址空间指针强转，并把 `copy_to_user` 返回的“未拷贝字节数”转换成 Zig 习惯的 `0` 或 `-EFAULT`。
+
+#### 实验 A：很多内核接口其实可以不写 C 包装，Zig 直接 `extern fn` 调用（已在客户机 insmod 实测通过）
+
+查客户机 `/usr/src/linux-headers-$(uname -r)/Module.symvers`，内核接口分两类：
+
+| 类型 | 实测例子（5.15.0-208-generic `Module.symvers`） | Zig 能否不写 C 包装直接 `extern fn`？ |
+| --- | --- | --- |
+| **真实导出的函数符号** | `kfree`（`0x037a0cba kfree vmlinux EXPORT_SYMBOL`）、`__kmalloc`、`mutex_lock`、`mutex_unlock`、`msleep`、`filp_open`、`filp_close`、`kernel_read`、`kernel_write`、`strlen`、`memcpy`、`memset` 都在导出表里 | **能！** 参数/返回值是平坦 C ABI（整数、指针、`usize`、`c_int`）且不依赖宏初始化器时，直接在 Zig 写 `extern fn` 即可，**0 行 C 包装**。例如 `extern fn kfree(p: ?*anyopaque) void;`——`hello_zig_kfree` 这种纯转发包装在技术上其实可以省掉（本项目保留它只是为了教学示例统一走 `hello_zig_*` 边界） |
+| **宏 / 内联函数 / 非导出内部符号** | `printk`（NOT-EXPORTED，宏，真实符号 `_printk`）、`kmalloc`（NOT-EXPORTED，头文件内联/宏，按 `size` 常量折叠选择 `kmalloc_caches`/`kmem_cache_alloc_trace`/`__kmalloc`，实测 `nm -u` 中 C 的 `kmalloc` 变成了 `kmem_cache_alloc_trace`）、`copy_to_user`（NOT-EXPORTED，内联含 `access_ok`/`__user`，导出的是 `_copy_to_user`）、`udelay`（NOT-EXPORTED）、`mutex_init`（宏，带锁名/lockdep key） | **不能直接 extern 这个名字**（写了也链接不上或宏展开缺失），必须经过 C 宏展开，或者手动改用底层真实导出符号 |
+
+实验 A 实测过程与结果（在客户机 `/tmp` 临时目录测试，测完已清理，未改动仓库代码）：
+1. 写了一个只含下面 4 行有效代码的 `direct.zig`（没有任何对应 C 包装函数）：
+   ```zig
+   extern fn strlen(s: [*:0]const u8) usize;
+   extern fn kfree(p: ?*anyopaque) void;
+   export fn direct_strlen_test() usize { return strlen("hello direct kernel call"); }
+   export fn direct_kfree_from_zig(p: ?*anyopaque) void { kfree(p); }
+   ```
+2. 用 `zig-as-c` 原版参数跑 `zig build-obj -ofmt=c` 生成 `host.c`，再交客户机 Kbuild 编译 `direct_test.ko`：**退出码 `0`**。`nm -u direct_test.ko` 里直接是 `U kfree` 和 `U strlen`（直接引用 vmlinux 导出符号）。
+3. 客户机 `insmod` 后 `dmesg` 真实输出（C 里 `kmalloc` 分配，传给 Zig 直接调 `kfree` 释放）：
+   ```text
+   direct_test: strlen("hello direct kernel call") from Zig = 24 (expect 24)
+   direct_test: Zig freed kmalloc'd pointer directly via extern kfree (no wrapper)
+   ```
+4. 两个安全性确认：
+   - `tools/check_externs.py` 只管 `hello_zig_` 前缀的自家桥接函数（`DEFAULT_PREFIX = "hello_zig_"`），直接 extern 内核的 `strlen`/`kfree` 不会被它误判拦截（拿生成的 `host.c` 实跑 `check_externs.py` 退出码为 `0`）。反过来说，直接 `extern` 内核函数的参数宽度要自己在 Zig 里写对（它没有 C 原型帮你交叉比对）。
+   - 客户机 `CONFIG_MODVERSIONS=y`，模块的 ABI 版本 CRC 表存放在 `.ko` 的 `__versions` 段（由 `modpost` 扫描所有 `.o` 的真实未定义符号生成，不依赖 C 头文件 `#include`），因此 Zig 直接 `extern` 内核导出符号同样受 `insmod` 时的 CRC 校验保护。
+
+#### 实验 B：不能“提前把几百个包装写好备着”（`modpost` 会拦截没人调用的坏包装）
+
+在 C 里写了一个**全模块没有任何人调用**的普通包装函数 `void unused_bloat_wrapper(void)`，内部调用内核 `kallsyms` 里存在但**未导出**的内部符号 `__x64_sys_getpid`：
+- **不加 `static` 时**：Kbuild 跑到 `modpost` 直接失败（退出码 `2`）：
+  ```text
+  ERROR: modpost: "__x64_sys_getpid" [...] undefined!
+  ```
+  原因：`modpost` 检查链接进模块的**所有 `.o` 的全部未定义符号**，不管这个 C 函数有没有被调用；非 `static` 全局函数一定会被编进 `.o`。
+- **加上 `static` 后**：GCC `-O2` 会把没人调用的 `static` 死函数整个删掉，Kbuild 编译通过（退出码 `0`），`nm -u` 里也完全没有了 `__x64_sys_getpid`。
+
+#### 控制 `c/` 规模的 4 条实操原则
+
+1. **分流（少写 C）**：先用 `grep -w 符号名 /lib/modules/$(uname -r)/build/Module.symvers` 查一下。如果它是 `EXPORT_SYMBOL`/`EXPORT_SYMBOL_GPL`（本模块 `MODULE_LICENSE("GPL")` 两种都能用）且参数只是普通整数/指针，直接在 Zig 里 `extern fn` 调用（如 `kfree`、`msleep`、`strlen`、`memcpy`），**不写 C 包装**；宏、内联、`__user` 转换、`DEFINE_*` 初始化器才写 C。
+2. **包“策略与语义”，不包“1:1 函数转发”**：学 `virtax` 的 `heap.c`——不要分别包 `kmalloc`/`kmalloc_array`/`kcalloc`/`kvmalloc`/`vzalloc` 五六个函数，而是根据你的业务定义一个 `my_alloc(size)`（在 C 里固定好 `GFP_KERNEL` 和分配策略）。一个策略包装顶掉一排内核接口。
+3. **按子系统拆文件，复杂内核对象放在 C 侧持有**：接口多了以后，`c/` 目录自然演进成 `c/mem.c`、`c/lock.c`、`c/file.c`，Zig 侧对应 `zig/kernel/mem.zig` 等（在 `Kbuild` 的 `hello_zig-y` 里把新增 `.o` 加进去即可），避免单文件膨胀。`mutex`/`spinlock`/链表头/工作队列这类依赖宏初始化和 `.config` 布局的对象，在 C 文件里静态或动态初始化好，Zig 只通过指针/句柄操作。
+4. **接口上百个时用脚本生成（消灭“一处接口改三处”）**：写一个小 Python 生成器（例如 `tools/gen_wrappers.py`），用一张表（包装名、返回类型、参数类型、包含头文件）同时生成 `c/gen_ops.c`、`c/gen_ops.h` 和 `zig/gen_kernel.zig`，在 `build.sh` 里 `check_externs.py` 之前执行。因为三处签名来自同一张表，既不会写漏也不会类型写歪，而且生成物照样受 `check_externs.py` 宽度检查保护。
+
 ---
 
 ## 7. 三道安全防线（移植自 `virtax` `build.rs` 并实测拦截）
