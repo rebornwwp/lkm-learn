@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# One-command end-to-end test of the Zig hello-1 module in the shared QEMU VM:
+# One-command end-to-end test of the Zig hello-1 module (legacy fixed entry names
+# init_module/cleanup_module exported directly from Zig, as in examples/hello-1.c):
 #   0. Ensure the VM is reachable and the guest has kernel headers + gcc + make.
-#   1. ./build.sh --vm  (host Zig 0.17.1 emits host.c; guest Kbuild compiles hello1.ko).
-#   2. insmod -> lsmod/modinfo -> assert dmesg "Hello world 1." -> rmmod
-#      -> assert dmesg "Goodbye world 1."
+#   1. ./build.sh --vm  (host Zig 0.17.1 emits host.c; guest Kbuild compiles hello1.ko),
+#      plus nm checks that init_module/cleanup_module are real global symbols in
+#      the .ko with no hello1_init/hello1_start wrapper indirection.
+#   2. insmod -> lsmod/modinfo -> assert dmesg "Hello world 1." -> assert init_module
+#      still resident in kallsyms (.text, not reclaimed like hello-2's .init.text)
+#      -> rmmod -> assert module gone and dmesg "Goodbye world 1."
 #
 # The VM belongs to the qemu-lkm-demo project (LKM_DEMO_ROOT). No host sudo needed.
 set -euo pipefail
@@ -61,18 +65,53 @@ fi
 echo "=== 1. Building Zig hello-1 (zig -> host.c -> guest Kbuild -> .ko) ==="
 "$DIR/build.sh" --vm
 
+echo "--- nm checks on $MODULE.ko (direct Zig exports, no C wrapper glue) ---"
+nm "$DIR/build/$MODULE.ko" | grep -E ' (init_module|cleanup_module|hello1_log_info)$'
+nm "$DIR/build/$MODULE.ko" | grep -qE ' T init_module$' || { echo "FAIL: no global T init_module" >&2; exit 1; }
+nm "$DIR/build/$MODULE.ko" | grep -qE ' T cleanup_module$' || { echo "FAIL: no global T cleanup_module" >&2; exit 1; }
+if nm "$DIR/build/$MODULE.ko" | grep -qE ' (hello1_init|hello1_exit|hello1_start|hello1_stop)$'; then
+    echo "FAIL: legacy-style module should not contain wrapper symbols" >&2
+    exit 1
+fi
+
 echo "=== 2. Load / verify / unload in the guest ==="
 "${SSH[@]}" "bash -s" <<REMOTE
 set -euo pipefail
 cd "$GUEST_DIR"
+cleanup() { sudo rmmod $MODULE 2>/dev/null || true; }
+trap cleanup EXIT
+cleanup
+
+base_init=\$(sudo dmesg | wc -l)
 sudo insmod ./$MODULE.ko
-echo "--- lsmod ---"; lsmod | grep -E "^$MODULE\b" || true
-echo "--- modinfo ---"; modinfo ./$MODULE.ko | grep -E "description|license|author|vermagic" || true
-sudo dmesg | tail -n 4
-sudo dmesg | grep -q "Hello world 1." || { echo "FAIL: no 'Hello world 1.' in dmesg" >&2; exit 1; }
+
+echo "--- lsmod ---"; lsmod | grep -E "^$MODULE\b"
+echo "--- modinfo ---"; modinfo ./$MODULE.ko | grep -E "description|license|author|vermagic"
+[[ "\$(modinfo -F license ./$MODULE.ko)" == "GPL" ]] || { echo "FAIL: license is not GPL" >&2; exit 1; }
+
+echo "--- .text residency check (contrast with hello-2 __init) ---"
+if [ -e /sys/module/$MODULE/sections/.init.text ]; then
+    echo "FAIL: unexpected .init.text section (no __init in legacy style)" >&2; exit 1
+fi
+if ! sudo grep '\\[$MODULE\\]' /proc/kallsyms | grep -qE '[[:space:]]init_module[[:space:]]'; then
+    echo "FAIL: init_module missing from kallsyms (expected resident in .text)" >&2; exit 1
+fi
+sudo grep '\\[$MODULE\\]' /proc/kallsyms | grep -E '[[:space:]](init_module|cleanup_module)[[:space:]]'
+echo "OK: init_module still resident in .text after insmod (no __init reclamation)"
+
+echo "--- dmesg after insmod (new lines) ---"
+sudo dmesg | tail -n "+\$((base_init + 1))"
+sudo dmesg | tail -n "+\$((base_init + 1))" | grep -qF "Hello world 1." || { echo "FAIL: no 'Hello world 1.' in new dmesg" >&2; exit 1; }
+
+base_exit=\$(sudo dmesg | wc -l)
 sudo rmmod $MODULE
-sudo dmesg | tail -n 3
-sudo dmesg | grep -q "Goodbye world 1." || { echo "FAIL: no 'Goodbye world 1.' in dmesg" >&2; exit 1; }
+trap - EXIT
+if lsmod | grep -qE "^$MODULE\b" || [ -d /sys/module/$MODULE ]; then
+    echo "FAIL: $MODULE still present after rmmod" >&2; exit 1
+fi
+echo "--- dmesg after rmmod (new lines) ---"
+sudo dmesg | tail -n "+\$((base_exit + 1))"
+sudo dmesg | tail -n "+\$((base_exit + 1))" | grep -qF "Goodbye world 1." || { echo "FAIL: no 'Goodbye world 1.' in new dmesg" >&2; exit 1; }
 REMOTE
 
 echo ""

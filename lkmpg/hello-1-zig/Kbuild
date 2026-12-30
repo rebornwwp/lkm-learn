@@ -1,5 +1,5 @@
 obj-m := hello1.o
-hello1-y := c/main.o c/kernel_ops.o zig.o
+hello1-y := c/module_info.o c/kernel_ops.o zig.o
 
 # The Zig, as the C it writes out (host.c through zig.c), with zig.h and the
 # few standard headers zig.h asks for. Quiet only for zig.o (never for our

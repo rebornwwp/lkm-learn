@@ -12,6 +12,10 @@ lkmpg 上游克隆（参考书 + 纯 C 原例）单独留在 `/home/reborn/lkmpg
 
 hello-1 用固定函数名 `init_module()` / `cleanup_module()`；hello-2 演示**现代推荐写法**：用 `module_init()` / `module_exit()` 宏把**任意名字的函数**注册为入口和出口。
 
+本仓库的两个 Zig 目录正好一比一对应这两种写法，形成直接对照：
+- [`../hello-1-zig`](../hello-1-zig/README.md)：还原原例固定名写法，**由 Zig 直接 `export fn init_module` / `cleanup_module`**（不用 `module_init` 宏、无 `__init`/`__exit`、无 C 入口包装，入口常驻 `.text`）。
+- 本目录 `../hello-2-zig`：C 里写 `static __init hello_2_init` / `static __exit hello_2_exit` + `module_init`/`module_exit` 宏（生成 `init_module` 别名、经 `__copy` 进入 `.init.text`/`.exit.text`），函数体再调 Zig 的 `hello2_start`/`hello2_stop`。
+
 先给一张逐项对照表（全部基于代码与本目录实测）：
 
 | 对比项 | hello-1（`examples/hello-1.c`） | hello-2（`examples/hello-2.c`） |
@@ -105,7 +109,7 @@ MODULE_AUTHOR("lkm-learn");
 
 ### 2.3 为什么入口胶水仍必须留在 C
 
-1. **`module_init` 的 `alias` + `__copy` 约束**（hello-1 坑 1）：`module_init` 展开后含 `__attribute__((alias("hello_2_init")))` 和 `__attribute__((__copy__(hello_2_init)))`，要求目标函数**在同一个 C 编译单元里定义/声明**，不能直接指向 Zig 编译单元里的符号。
+1. **`module_init` 的 `alias` + `__copy` 约束**（见 [`../hello-1-zig/README.md`](../hello-1-zig/README.md) 第 6 节坑 1 的实测报错）：`module_init` 展开后含 `__attribute__((alias("hello_2_init")))` 和 `__attribute__((__copy__(hello_2_init)))`，要求目标函数**在同一个 C 编译单元里定义/声明**，不能直接指向 Zig 编译单元里的符号。（对照：`hello-1-zig` 因为不用 `module_init` 宏，而是直接导出 `init_module` 符号本身，靠普通跨 `.o` 链接解析，所以不需要 C 包装。）
 2. **`static` 与 `__init`/`__exit` 是内核 C 属性**：写在 C 的薄入口上，入口函数名、`static` 链接属性、`.init.text`/`.exit.text` 节归属都能用 gcc 原生机制表达，并且可以用 `readelf`/`nm` 直接验证。
 3. **内核宏留在 C**：`pr_info`、`module_init`、`module_exit`、`MODULE_LICENSE` 都是内核宏（部分含 GCC 语句表达式/属性），Zig 不解析内核头，统一通过 C 薄封装触达。
 
@@ -230,7 +234,7 @@ Kbuild 编译 `obj-m`（可加载模块）时会在 gcc 命令行传入 **`-DMOD
 这 3 行把前面好几个知识点一次性坐实了：
 - `-DMODULE`：证明 `module_init` 走的是 3.1-A 的 `alias` 分支。
 - `-DKBUILD_MODNAME='"hello_2"'`：证明 `hello-2` 里的 `-` 是 **Kbuild 在生成预处理宏时**就换成了 `_`，后面会一路传给 `__this_module.name` 和 `modinfo`（见 5.1）。
-- `-DKBUILD_BASENAME='"main"'`：再次印证 hello-1 讲的“`main.c` 文件名不特殊”——Kbuild 只是把你的源文件名变成字符串宏 `KBUILD_BASENAME`，跟程序入口毫无关系。
+- `-DKBUILD_BASENAME='"main"'`：再次印证“源文件名不特殊”——Kbuild 只是把源文件名变成字符串宏 `KBUILD_BASENAME`，跟程序入口毫无关系（本例放 C 入口的文件恰好叫 `main.c` 也只是清单里的一个普通名字；`hello-1-zig` 甚至根本不设 `main.c`，元数据文件直接叫 `module_info.c`）。
 
 ### 3.3 为什么 lkmpg 强调“必须先定义函数，再调宏”（实测报错）
 
