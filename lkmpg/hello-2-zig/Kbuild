@@ -1,0 +1,15 @@
+# Module file name keeps lkmpg's hyphen: hello-2.ko. Kbuild turns '-' into '_'
+# for the internal module name (KBUILD_MODNAME = "hello_2", seen by lsmod).
+obj-m := hello-2.o
+hello-2-y := c/main.o c/kernel_ops.o zig.o
+
+# The Zig, as the C it writes out (host.c through zig.c), with zig.h and the
+# few standard headers zig.h asks for. Quiet only for zig.o (never for our
+# hand-written C files): unused std.Io vtable helpers, C99 declaration style,
+# zig.h's own memcpy/memset declarations and its #if tests of float macros a
+# kernel does not define.
+CFLAGS_zig.o := -I$(src)/zig-kernel
+CFLAGS_zig.o += $(foreach quiet,unused-variable unused-but-set-variable unused-const-variable unused-function \
+		declaration-after-statement \
+		builtin-declaration-mismatch incompatible-library-redeclaration undef,\
+	$(call cc-disable-warning,$(quiet)))

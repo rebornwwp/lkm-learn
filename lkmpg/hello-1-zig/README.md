@@ -21,7 +21,7 @@ lkmpg 上游克隆（参考书 + 纯 C 原例）单独留在 `/home/reborn/lkmpg
 2. **`pr_info` 写的是内核日志环形缓冲区，不是终端**：要用 `dmesg` 或 `journalctl -k` 看，`insmod` 本身不回显。
 3. **`MODULE_LICENSE("GPL")` 必须有**：否则内核被标记 tainted，且无法使用 GPL-only 导出符号。
 4. **启动函数返回 0 = 成功**；返回非 0 = 失败，模块不会被加载。清理函数负责撤销启动做过的事。
-5. **模块名里的 `-` 会变 `_`**：`hello-1.ko` 加载后 `lsmod`/`rmmod` 用 `hello_1`。本例模块名直接叫 `hello1`（无连字符），`rmmod hello1` 即可。
+5. **模块名里的 `-` 在内核里会变 `_`**：`hello-1.ko` 加载后内核模块名是 `hello_1`，`lsmod` 和 `/sys/module/` 都显示 `hello_1`（用户态 `rmmod` 传 `hello_1` 或 `hello-1` 均可，kmod 会把 `-` 归一化为 `_`，已在 `../hello-2-zig` 实测）。本例模块名直接叫 `hello1`（无连字符），`rmmod hello1` 即可。
 
 ## 2. 原始 C 版（examples/hello-1.c）
 
