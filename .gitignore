@@ -35,4 +35,4 @@ modules.order
 zig-lkm/build/
 __pycache__/
 *.pyc
-hello-1-zig/build/
+lkmpg/*/build/

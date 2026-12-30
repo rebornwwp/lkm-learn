@@ -19,7 +19,14 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
 MODULE="hello1"
-LKM_DEMO_ROOT="${LKM_DEMO_ROOT:-$(cd "$DIR/.." && pwd)}"
+# The QEMU VM / SSH config belong to the qemu-lkm-demo project. Find its root by
+# walking up from this example dir until start-vm.sh is found (robust to nesting
+# depth, e.g. lkmpg/hello-1-zig). Override with LKM_DEMO_ROOT if needed.
+if [[ -z "${LKM_DEMO_ROOT:-}" ]]; then
+    d="$DIR"
+    while [[ "$d" != "/" && ! -f "$d/start-vm.sh" ]]; do d="$(dirname "$d")"; done
+    LKM_DEMO_ROOT="$d"
+fi
 MODE="local"
 if [[ "${1:-}" == "--vm" ]]; then
     MODE="vm"

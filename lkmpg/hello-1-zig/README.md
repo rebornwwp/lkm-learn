@@ -1,9 +1,9 @@
 # hello-1（Zig 实现）—— 最简单的内核模块
 
-对应 lkmpg 原例：[`examples/hello-1.c`](../../lkmpg/examples/hello-1.c)｜书章节：Getting Started → Hello World（<https://sysprog21.github.io/lkmpg/>）
+对应 lkmpg 原例：[`examples/hello-1.c`](../../../lkmpg/examples/hello-1.c)｜书章节：Getting Started → Hello World（<https://sysprog21.github.io/lkmpg/>）
 
-本目录（`qemu-lkm-demo/hello-1-zig/`）用 **Zig 0.17.1** 复现 hello-1，沿用同仓库 `zig-lkm` 验证过的 **Zig → C → Kbuild** 链路。
-约定：**一个例子一个目录**（本目录 `hello-1-zig/`，后续 `hello-2-zig/`、`chardev-zig/` 依此类推，均放在 `qemu-lkm-demo/` 下与 `zig-lkm` 平级）。
+本目录（`qemu-lkm-demo/lkmpg/hello-1-zig/`）用 **Zig 0.17.1** 复现 hello-1，沿用同仓库 `zig-lkm` 验证过的 **Zig → C → Kbuild** 链路。
+约定：**一个例子一个目录**（本目录 `hello-1-zig/`，后续 `hello-2-zig/`、`chardev-zig/` 依此类推，均放在 `qemu-lkm-demo/lkmpg/` 下，各自独立自包含）。
 lkmpg 上游克隆（参考书 + 纯 C 原例）单独留在 `/home/reborn/lkmpg`，不并入本仓库。
 
 ## 1. hello-1 教什么
@@ -97,7 +97,7 @@ hello-1 的函数太小，gcc 只用 `push %rbp`/`pop %rbp` 帧指针，没有 `
 复用现有 QEMU 客户机（属 `qemu-lkm-demo` 项目，`LKM_DEMO_ROOT` 默认指向它）。宿主机无需 sudo。
 
 ```bash
-cd /home/reborn/qemu-lkm-demo/hello-1-zig
+cd /home/reborn/qemu-lkm-demo/lkmpg/hello-1-zig
 
 ./run-qemu.sh        # 一键：检查/启动 VM + 装齐编译依赖 → 构建 → insmod → dmesg 断言 → rmmod
 ./build.sh --vm      # 只构建（宿主机 Zig 生成 host.c，客户机 Kbuild 编出 build/hello1.ko）
