@@ -580,8 +580,11 @@ sudo dmesg | tail -n 3               # 看到 Goodbye, world 2
 
 ---
 
-## 10. 下一步：hello-3 预告
+## 10. 下一步：hello-3（已完成，见 `../hello-3-zig/`）
 
-`hello-3` 会引入 `static int hello3_data __initdata = 3;`，并用 `pr_info("Hello, world %d\n", hello3_data)` 做**带参数的格式化打印**。学 hello-3 时我们会：
-1. 验证 `__initdata` 变量对应的 `.init.data` 节及运行期回收；
-2. 设计 Zig 打印格式化整数/字符串的最干净边界方式（在 Zig 内用 `std.fmt` 格式化进固定栈缓冲区、或 C 薄封装接收整数参数调 `pr_info`），保持“Zig 不碰内核宏”的原则。
+> **已完成**：Zig 版 hello-3 位于 [`../hello-3-zig/`](../hello-3-zig/README.md)（端到端 `./run-qemu.sh` 退出码 0）。与本文 4.4 节“Zig `hello2_start` 留在 `.text` 未被回收”形成对照：hello-3-zig 把变量 `hello3_data` 放进 `.init.data`、把读它的 Zig 函数 `hello3_start` 用 `linksection(".init.text")` 放进 `.init.text`，实现了 init 代码+数据一起回收。
+
+原例 `hello-3` 引入 `static int hello3_data __initdata = 3;`，并用 `pr_info("Hello, world %d\n", hello3_data)` 做**带参数的格式化打印**。核心看点：
+1. 验证 `__initdata` 变量对应的 `.init.data` 节、初值 `3` 及运行期回收（含 `/proc/vmallocinfo` 内存区间验证）；
+2. 用 Zig 0.17.1 的 `std.mem.printSentinel`（`std.fmt.bufPrintSentinel` 的替代）在栈上格式化字符串、经 C 的 `pr_info("%s", msg)` 输出，保持“Zig 不碰内核宏”的原则；
+3. 理解为什么引用 `.init.data` 的函数自己也必须在 `.init.text`（`modpost` Section mismatch 实测与硬失败门禁）。

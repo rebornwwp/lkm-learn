@@ -1,0 +1,17 @@
+# How the module's Zig is written out as C (host.c), one word a line after the input: the C a kernel's own build
+# compiles with the C that touches the kernel. Same flags as virtax worker/kernel/zig-as-c on x86-64:
+# -target x86_64-linux-none        freestanding target (no libc / OS ABI assumptions)
+# -mcpu=x86_64-sse-sse2-mmx-x87    leading '-' in CPU feature names DISABLES them: no SSE/SSE2/MMX/x87 FPU
+#                                  instructions (the Linux kernel forbids FPU/SIMD in normal module code)
+# -mno-red-zone                    no 128-byte red zone below RSP (interrupts overwrite the red zone)
+# -fno-stack-check                 no stack-clash probe helper calls
+# -O ReleaseSmall                  small optimized C without debug safety bloat
+build-obj
+-ofmt=c
+-target
+x86_64-linux-none
+-mcpu=x86_64-sse-sse2-mmx-x87
+-mno-red-zone
+-fno-stack-check
+-O
+ReleaseSmall
