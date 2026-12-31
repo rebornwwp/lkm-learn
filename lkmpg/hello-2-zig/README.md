@@ -582,7 +582,7 @@ sudo dmesg | tail -n 3               # 看到 Goodbye, world 2
 
 ## 10. 下一步：hello-3（已完成，见 `../hello-3-zig/`）
 
-> **已完成**：Zig 版 hello-3 位于 [`../hello-3-zig/`](../hello-3-zig/README.md)（端到端 `./run-qemu.sh` 退出码 0）。与本文 4.4 节“Zig `hello2_start` 留在 `.text` 未被回收”形成对照：hello-3-zig 把变量 `hello3_data` 放进 `.init.data`、把读它的 Zig 函数 `hello3_start` 用 `linksection(".init.text")` 放进 `.init.text`，实现了 init 代码+数据一起回收。
+> **已完成**：Zig 版 hello-3 位于 [`../hello-3-zig/`](../hello-3-zig/README.md)（端到端 `./run-qemu.sh` 退出码 0）。与本文 4.4 节“Zig `hello2_start` 留在 `.text` 未被回收”形成对照：hello-3-zig 在 C 用原生宏定义 `int hello3_data __initdata = 3;`（去掉 `static` 以便跨编译单元链接）放进 `.init.data`，Zig 用 `extern var hello3_data: c_int;` 引用它，并把读它的 Zig 函数 `hello3_start` 用 `linksection(".init.text")` 放进 `.init.text`，实现了 init 代码+数据一起回收。
 
 原例 `hello-3` 引入 `static int hello3_data __initdata = 3;`，并用 `pr_info("Hello, world %d\n", hello3_data)` 做**带参数的格式化打印**。核心看点：
 1. 验证 `__initdata` 变量对应的 `.init.data` 节、初值 `3` 及运行期回收（含 `/proc/vmallocinfo` 内存区间验证）；

@@ -12,7 +12,9 @@
  */
 
 /* Implemented in Zig (zig/host.zig), called by C (c/main.c):
- * - hello3_start lives in .init.text (linksection) and is reclaimed after init;
+ * - hello3_start lives in .init.text (linksection(".init.text")) and reads
+ *   C's `int hello3_data __initdata = 3;` via extern; both it and hello3_data
+ *   are reclaimed after module init finishes;
  * - hello3_stop lives in normal .text and is called on module exit. */
 int hello3_start(void);
 void hello3_stop(void);

@@ -8,14 +8,15 @@ Checks (via `readelf -sW`, `readelf -SW` and the raw bytes of `.init.data`):
   2. `module_exit(hello_3_exit)` makes global `cleanup_module` an alias of
      `hello_3_exit`: same Value and same section index, both in `.exit.text`;
      `hello_3_exit` is LOCAL.
-  3. Zig's private `var hello3_data: c_int linksection(".init.data") = 3;`
-     (the equivalent of `static int hello3_data __initdata = 3;`) produces a
-     LOCAL OBJECT symbol of size 4 in `.init.data`, and the 4 bytes stored at
-     that symbol's offset in the .ko file are little-endian integer 3.
-     (Its C symbol name emitted by stage2_c is `host_hello3_data__<id>`.)
-  4. Zig's `hello3_start` (which reads hello3_data) is GLOBAL and placed in
-     `.init.text` -- NOT `.text` -- so it is reclaimed with `.init.data` and
-     never references init data from permanent text.
+  3. C's `int hello3_data __initdata = 3;` in c/main.c (no `static`, so Zig's
+     `extern var hello3_data` in another translation unit can link to it)
+     produces an exact-name GLOBAL OBJECT symbol `hello3_data` of size 4 in
+     `.init.data`, and the 4 bytes stored at that symbol's offset in the .ko
+     file are little-endian integer 3 (GLOBAL proves external linkage;
+     `.init.data` proves `__initdata` was kept).
+  4. Zig's `hello3_start` (which reads hello3_data via `extern var`) is GLOBAL
+     and placed in `.init.text` -- NOT `.text` -- so MODPOST sees no illegal
+     `.text` -> `.init.data` reference and both code and data are reclaimed.
   5. Zig's `hello3_stop` is GLOBAL and placed in ordinary resident `.text`.
 
 Usage:
@@ -84,13 +85,9 @@ def parse_sections(readelf_S: str) -> dict[str, Sec]:
 
 
 def find_data_symbol(syms: dict[str, Sym]) -> Sym | None:
-    matches = [
-        s for name, s in syms.items()
-        if name == "hello3_data" or re.fullmatch(r".*_hello3_data__\d+", name)
-    ]
-    if len(matches) != 1:
-        return matches[0] if matches else None
-    return matches[0]
+    # Defined in C (c/main.c) as `int hello3_data __initdata = 3;`, so its ELF
+    # symbol name is exactly `hello3_data` with GLOBAL binding (not Zig's __<id>).
+    return syms.get("hello3_data")
 
 
 def verify(syms: dict[str, Sym], sections: dict[str, Sec], init_data_blob: bytes) -> list[str]:
@@ -144,34 +141,39 @@ def verify(syms: dict[str, Sym], sections: dict[str, Sec], init_data_blob: bytes
             if cm.ndx != want or he.ndx != want:
                 errors.append(f"__exit expected both in .exit.text (ndx {want}), got {cm.ndx} and {he.ndx}")
 
-    # 3: hello3_data in .init.data as LOCAL 4-byte OBJECT with initial value 3
+    # 3: hello3_data in .init.data as GLOBAL 4-byte OBJECT with initial value 3
     dsym = find_data_symbol(syms)
-    data_matches = [
-        name for name in syms
-        if name == "hello3_data" or re.fullmatch(r".*_hello3_data__\d+", name)
-    ]
-    if len(data_matches) != 1:
+    if dsym is None:
         errors.append(
-            f"expected exactly 1 Zig hello3_data symbol, found {data_matches} "
-            "(without linksection, GCC -O2 can constant-fold a never-written static int away entirely)"
+            "missing symbol 'hello3_data' in symbol table "
+            "(expected C `int hello3_data __initdata = 3;` in c/main.c)"
         )
-    elif dsym is not None:
+    else:
         if dsym.stype != "OBJECT":
             errors.append(f"{dsym.name} must be OBJECT, got {dsym.stype}")
-        if dsym.bind != "LOCAL":
-            errors.append(f"{dsym.name} comes from non-pub Zig var (C static), expected bind=LOCAL, got {dsym.bind}")
+        if dsym.bind != "GLOBAL":
+            errors.append(
+                f"{dsym.name} must have external linkage for Zig's `extern var` (no `static` in C), "
+                f"expected bind=GLOBAL, got {dsym.bind}"
+            )
         if dsym.size != 4:
             errors.append(f"{dsym.name} is c_int (4 bytes), expected size 4, got {dsym.size}")
-        if ".init.data" in sections:
+        if ".init.data" not in sections:
+            errors.append(
+                f"{dsym.name} is at ndx {dsym.ndx}, but ELF section .init.data does not exist "
+                "(is `__initdata` missing on C's hello3_data?)"
+            )
+        else:
             want = str(sections[".init.data"].ndx)
             if dsym.ndx != want:
                 errors.append(f"{dsym.name} expected in .init.data (ndx {want}), got ndx {dsym.ndx}")
-        if dsym.size == 4 and 0 <= dsym.value and dsym.value + 4 <= len(init_data_blob):
-            val = struct.unpack("<i", init_data_blob[dsym.value : dsym.value + 4])[0]
-            if val != 3:
-                errors.append(f"{dsym.name} initial value in .init.data is {val}, expected 3")
-        else:
-            errors.append(f"{dsym.name} offset {dsym.value} out of range of .init.data blob ({len(init_data_blob)} bytes)")
+            if dsym.ndx == want:
+                if dsym.size == 4 and 0 <= dsym.value and dsym.value + 4 <= len(init_data_blob):
+                    val = struct.unpack("<i", init_data_blob[dsym.value : dsym.value + 4])[0]
+                    if val != 3:
+                        errors.append(f"{dsym.name} initial value in .init.data is {val}, expected 3")
+                else:
+                    errors.append(f"{dsym.name} offset {dsym.value} out of range of .init.data blob ({len(init_data_blob)} bytes)")
 
     # 4: hello3_start must live in .init.text (reads .init.data, reclaimed with it)
     if zs:
@@ -201,7 +203,7 @@ def self_test() -> None:
     51: 0000000000000000    20 FUNC    LOCAL  DEFAULT    5 hello_3_init
     52: 0000000000000020   564 FUNC    GLOBAL DEFAULT    5 hello3_start
     53: 0000000000000040    25 FUNC    GLOBAL DEFAULT    3 hello3_stop
-    54: 0000000000000000     4 OBJECT  LOCAL  DEFAULT   24 host_hello3_data__217
+    54: 0000000000000000     4 OBJECT  GLOBAL DEFAULT   24 hello3_data
 """
     sec_text = """\
   [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al
@@ -216,23 +218,24 @@ def self_test() -> None:
     blob3 = struct.pack("<i", 3)
     assert verify(syms, secs, blob3) == []
 
-    # Case 1: hello3_data left in ordinary .data (missing linksection)
+    # Case 1: C hello3_data left in ordinary .data (missing `__initdata`)
     bad = dict(syms)
-    bad["host_hello3_data__217"] = Sym("host_hello3_data__217", 0, 4, "OBJECT", "LOCAL", "3")
+    bad["hello3_data"] = Sym("hello3_data", 0, 4, "OBJECT", "GLOBAL", "3")
     errs = verify(bad, secs, blob3)
     assert any("expected in .init.data" in e for e in errs), errs
 
-    # Case 2: hello3_data exported globally (lost `static` semantics)
+    # Case 2: C hello3_data declared `static` (LOCAL instead of GLOBAL; Zig extern cannot link)
     bad2 = dict(syms)
-    bad2["host_hello3_data__217"] = Sym("host_hello3_data__217", 0, 4, "OBJECT", "GLOBAL", "24")
+    bad2["hello3_data"] = Sym("hello3_data", 0, 4, "OBJECT", "LOCAL", "24")
     errs2 = verify(bad2, secs, blob3)
-    assert any("expected bind=LOCAL" in e for e in errs2), errs2
+    assert any("expected bind=GLOBAL" in e for e in errs2), errs2
 
     # Case 3: wrong initial value stored in .init.data
     errs3 = verify(syms, secs, struct.pack("<i", 4))
     assert any("initial value" in e and "expected 3" in e for e in errs3), errs3
 
-    # Case 4: hello3_start left in .text while touching .init.data (the modpost mismatch case)
+    # Case 4: hello3_start lost linksection(".init.text") while reading .init.data
+    # (the classic MODPOST section-mismatch case: .text -> .init.data)
     bad4 = dict(syms)
     bad4["hello3_start"] = Sym("hello3_start", 0x20, 564, "FUNC", "GLOBAL", "3")
     errs4 = verify(bad4, secs, blob3)
@@ -281,7 +284,7 @@ def main() -> int:
     lines = [
         f"init_module == hello_3_init at value 0x{im.value:x} in .init.text (ndx {im.ndx}), hello_3_init bind={hi.bind}",
         f"cleanup_module == hello_3_exit at value 0x{cm.value:x} in .exit.text (ndx {cm.ndx}), hello_3_exit bind={he.bind}",
-        f"{dsym.name}: LOCAL {dsym.stype} size={dsym.size} in .init.data (ndx {dsym.ndx}), initial bytes={init_blob[dsym.value:dsym.value+4].hex()} (int 3)",
+        f"{dsym.name}: {dsym.bind} {dsym.stype} size={dsym.size} in .init.data (ndx {dsym.ndx}), initial bytes={init_blob[dsym.value:dsym.value+4].hex()} (int 3)",
         f"hello3_start in .init.text (ndx {zs.ndx}), hello3_stop in .text (ndx {ze.ndx})",
         "entry/section check: PASS",
     ]
