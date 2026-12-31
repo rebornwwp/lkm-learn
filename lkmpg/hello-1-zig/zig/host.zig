@@ -17,6 +17,13 @@
 //!
 //! `pub const panic = std.debug.no_panic;` is mandatory in a kernel: the
 //! default panic handler tries to write to an OS stderr that does not exist.
+//!
+//! Why `callconv(.c)` on every export: it selects the target's standard C ABI
+//! (x86_64 Linux -> x86_64_sysv), the exact convention the kernel's gcc-compiled
+//! callers use. With `-ofmt=c` it simply emits `__attribute__((sysv_abi))` in
+//! host.c (and `.c` is already the default for `export`/`extern`, written here
+//! explicitly for clarity). Do NOT use `.kernel` here -- that tag means a GPU
+//! compute kernel, not a Linux kernel module.
 
 const std = @import("std");
 const kernel = @import("kernel.zig");

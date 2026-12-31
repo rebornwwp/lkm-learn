@@ -77,6 +77,9 @@ export fn cleanup_module() callconv(.c) void {
 }
 ```
 
+**这里为什么写 `callconv(.c)`？**
+`callconv` 用来指定函数的**调用约定**（参数放哪些寄存器/栈、谁清理栈、返回值怎么传）。内核用 gcc 按 C 调用约定编译和调用模块入口，所以 Zig 导出的入口也必须用同一套约定：`.c` 表示“当前目标平台的标准 C ABI”（在 x86_64 Linux 上即 `x86_64_sysv`，我们 `-ofmt=c` 链路里会生成 `__attribute__((sysv_abi))`，与内核 gcc 默认一致）。其实 `export fn` 不写 `callconv` 默认也是 `.c`，显式写出来只是让跨边界约定一目了然。注意 `.kernel` 这个名字是 **GPU 计算核函数**约定，跟 Linux 内核模块无关，这里不能用。
+
 逐项对应原例：
 
 | 特征 | 原例 `hello-1.c` | 本目录 Zig 版 |
@@ -256,7 +259,7 @@ OK: init_module still resident in .text after insmod (no __init reclamation)
 
 ### 5.3 Zig 源码 vs 生成的 C：核心逻辑 1:1 直译，外面包脚手架
 
-`zig/host.zig`（38 行，含注释）+ `zig/kernel.zig`（10 行）生成的 `build/module/host.c` 共 **348 行**，核心部分真实内容：
+`zig/host.zig`（45 行，含注释）+ `zig/kernel.zig`（10 行）生成的 `build/module/host.c` 共 **348 行**，核心部分真实内容：
 
 ```c
 /* 字符串字面量包成静态数组 struct（"Hello world 1.\n" 含 \0 共 16 字节，另一句含 \0 共 17 字节） */

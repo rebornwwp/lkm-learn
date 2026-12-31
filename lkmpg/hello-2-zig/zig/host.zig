@@ -20,6 +20,8 @@ const kernel = @import("kernel.zig");
 pub const panic = std.debug.no_panic;
 
 /// Called via C's __init entry on insmod. 0 = load succeeds; nonzero = fail.
+/// `callconv(.c)` = the platform C ABI (sysv_abi on x86_64 Linux), matching the
+/// C caller in c/main.c (default for `export` too; `.kernel` would be GPU-only).
 export fn hello2_start() callconv(.c) c_int {
     kernel.log.info("Hello, world 2\n");
     return 0;
